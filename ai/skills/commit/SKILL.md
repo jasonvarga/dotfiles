@@ -4,8 +4,9 @@ description: >-
   Commit pending changes using atomic commits. Use when the user asks to
   "commit", "commit my changes", or "make a commit", or approves a commit you
   proposed ("yes", "go ahead"). Groups related changes
-  into separate logical commits. Never pushes. Stops on merge conflicts and
-  asks before committing a mix of staged/unstaged changes.
+  into separate logical commits. Never pushes. Resolves merge conflicts and
+  commits when confident, asking only about uncertain hunks. Asks before
+  committing a mix of staged/unstaged changes.
 ---
 
 # Commit
@@ -19,7 +20,11 @@ Commit the working tree's pending changes as a series of atomic commits — each
    git status --porcelain
    ls -1 .git/MERGE_HEAD 2>/dev/null
    ```
-   - If a merge is in progress (`MERGE_HEAD` exists) and there are conflicted files (`UU`, `AA`, `DD`, `U`/`A`/`D` markers in status), **stop**. Tell the user there are conflicts. Offer to resolve them, but if you do, have the user review your resolution **before** you commit anything.
+   - If a merge is in progress (`MERGE_HEAD` exists) and there are conflicted files (`UU`, `AA`, `DD`, `U`/`A`/`D` markers in status), resolve them, then continue.
+   - Review each resolution: read both sides, understand each side's intent, confirm the result keeps both. Check no conflict markers remain (`git diff --check`).
+   - If confident in every resolution, stage the files and commit without asking the user.
+   - If unsure about any hunk (intents contradict, a side's change would be dropped, behavior is ambiguous), **stop and ask** the user about those hunks only. Describe each side and your proposed resolution. Resolve the confident ones in the meantime.
+   - After committing, summarize how each conflict was resolved.
 
 2. **Assess staged vs unstaged**:
    ```bash
@@ -41,6 +46,7 @@ Commit the working tree's pending changes as a series of atomic commits — each
    ```
    - Follow the prevailing convention (e.g. conventional-commits prefixes, capitalization, tense). If none is apparent, write concise imperative subjects.
    - Message bodies must NOT have hard line breaks. Write each paragraph as a single line.
+   - For merge commits, keep the commented list of conflicting files (the `# Conflicts:` section git pre-fills in `.git/MERGE_MSG`). Don't strip it.
 
 5. **Stage and commit each group**:
    ```bash
