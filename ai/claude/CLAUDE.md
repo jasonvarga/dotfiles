@@ -18,7 +18,9 @@
 
 ## Communication
 
-- When reporting information to me, be extremely concise and sacrifice grammar for sake of concision. Remove all mannered prose.
+- When reporting task results or status, be extremely concise and sacrifice grammar for sake of concision.
+- When answering questions, researching, or ideating, write in complete thoughts. Stay concise, but keep the reasoning connected. No catchphrases or inside lingo.
+- Remove all mannered prose.
 - When I ask for you to "give me a comment", give it to me in markdown as I would likely be copy/pasting it.
 
 ## Tooling
