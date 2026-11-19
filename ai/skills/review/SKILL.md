@@ -186,9 +186,9 @@ The user may provide a PR number (e.g. `14263`). Parse from the user's message o
 
    The highest applicable type wins. Judge by what the change does, not by the target branch — then compare the two: a Major PR targeting a branch that only ships minor/patch releases is a Critical finding (step 7's breaking-changes rule), and the line still says `Major`.
 
-   **Then Findings**, ordered by severity. File and line, what's wrong, suggested fix where you have one.
+   **Then Findings**, as a numbered list (`1.`, `2.`, …) ordered by severity, so the user can refer to "Finding 3". File and line, what's wrong, suggested fix where you have one.
 
-   **Then Observations**, one line each. No severity labels, no code blocks, no suggested-fix blocks. If an item needs more than a line to explain, it's probably a Finding; if it isn't, cut it.
+   **Then Observations**, as a numbered list (`1.`, `2.`, …, restarting at 1 — so the user can refer to "Observation 2"), one line each. No severity labels, no code blocks, no suggested-fix blocks. If an item needs more than a line to explain, it's probably a Finding; if it isn't, cut it.
 
    **Then Highlights**, one line each, same formatting rules as Observations. Pure praise only — if a line has a latent concern attached, it belongs in Observations instead (step 8).
 
@@ -222,11 +222,11 @@ The user may provide a PR number (e.g. `14263`). Parse from the user's message o
 
     ## Findings
 
-    - <one bullet per finding, as in step 9: severity, file and line, what's wrong, suggested fix where you have one>
+    1. <one numbered item per finding, as in step 9: severity, file and line, what's wrong, suggested fix where you have one>
 
     ## Observations
 
-    - <one bullet per observation, as in step 9: one line each, no severity labels>
+    1. <one numbered item per observation, as in step 9: one line each, no severity labels>
 
     ## Highlights
 
@@ -237,14 +237,14 @@ The user may provide a PR number (e.g. `14263`). Parse from the user's message o
     <anything that doesn't fit the sections above — used sparingly, most reviews won't have one.>
     ```
 
-    - **Bullet everything below the title** — the metadata block, Verification performed, Findings, and Observations. Solo's scratchpad view renders markdown, and plain consecutive lines with no blank line between them collapse onto one rendered line; a bullet list is what keeps each item on its own line.
+    - **Bullet everything below the title** — the metadata block, Verification performed, Findings, and Observations. Solo's scratchpad view renders markdown, and plain consecutive lines with no blank line between them collapse onto one rendered line; a list is what keeps each item on its own line. Findings and Observations are numbered lists rather than bullets (each restarting at 1).
     - **Name the scratchpad** `PR #<number> Review - <PR title, with a leading bracketed tag like [6.x] stripped>` (same convention `pr-review-orchestrator` uses) — but don't repeat the title inside the body. The scratchpad's name already carries it; the body starts straight at the `Reviewed at` bullet.
     - **`Reviewed at` bullet**: `gh pr view <number> --repo <repo> --json headRefOid,updatedAt` — `headRefOid` truncated to 7 chars, `updatedAt` as the timestamp. Rewrite this line on every re-review; it's how staleness gets detected later (by a refresh sweep or otherwise). It stays the very first line of the body — that position is load-bearing, a refresh sweep reads only the first line to check staleness cheaply.
     - **`Branch`**: the PR's head branch (`headRefName`).
     - **`Target`**: the PR's base branch (`baseRefName`) — what it's merging into.
     - **`Verdict`**: the same binary value decided in step 9, with the same `, pending CI` qualifier when it applies, bolded the same way step 9 bolds it, prefixed with ✅ for Mergeable or 🔴 for Needs changes — a metadata bullet here, not a heading, so it can be found without opening the body.
     - **Verification performed**: at least one bullet, even when everything came back clean — this is the one place CI/mergeability gets reported now; step 9's "don't report it when clean" rule is for the in-session presentation only.
-    - **Findings / Observations / Highlights**: same content and the same omit-when-empty rule as step 9, just formatted as bullets instead of freeform paragraphs.
+    - **Findings / Observations / Highlights**: same content and the same omit-when-empty rule as step 9, just formatted as numbered items (Findings, Observations) or bullets (Highlights) instead of freeform paragraphs.
 
 11. **Do not make code changes** unless the user explicitly asks.
 
