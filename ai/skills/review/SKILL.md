@@ -50,7 +50,7 @@ The user may provide a PR number (e.g. `14263`). Parse from the user's message o
      gh run view <run-id> --repo <repo> --log-failed
      ```
    - **Exception: PR-title/metadata-only lint checks** (e.g. a semantic/conventional-commit PR-title check) that fail purely on the PR's title or description text — not the code — don't block "Mergeable." They're a one-line metadata edit, not a code fix. Report them as an Observation, not a Critical finding.
-   - If checks are still **pending/in progress** (not failed, not missing), say so — this makes the verdict **pending CI** (see step 9), but it does not by itself force "Needs changes."
+   - If checks are still **pending/in progress** (not failed, not missing), say so — this makes the verdict **pending CI** (see step 8), but it does not by itself force "Needs changes."
 
    **(b) Required checks that never ran.** Green ≠ complete. `gh pr checks` only lists checks that were actually triggered. **A branch being somewhat behind the base is fine and is *not* a blocker on its own** — don't ding a PR just for being out of date. The problem is only when it's so far behind that **required checks never ran at all**: on a badly stale branch, required checks configured on the base can be **absent entirely** (not failing), so a PR can look "all green" while its required CI never actually executed. Cross-reference `gh pr checks` against the base branch's required checks; if a required check is **missing** (never ran), treat it as **Critical** — the PR is not verifiably passing and can't be called "Mergeable" until CI actually runs. (`mergeStateStatus: BLOCKED` — unsatisfied required checks/reviews — is a signal; `BEHIND` alone just means out-of-date and is not itself a blocker.)
 
@@ -61,51 +61,24 @@ The user may provide a PR number (e.g. `14263`). Parse from the user's message o
    - `mergeable: UNKNOWN` → GitHub hasn't computed it yet; re-fetch, and don't assume clean.
    - `mergeStateStatus: CLEAN` (or `UNSTABLE`, i.e. only non-required checks failing) is mergeable from a merge-state standpoint — no need to call this out, just factor it into the verdict.
 
-   Reflect this in your verdict: red CI, required checks that never ran, or merge conflicts each independently block a "Mergeable" verdict outright. **Pending/in-progress CI does not** — it doesn't turn a clean PR into "Needs changes"; it just marks the verdict as pending CI (see step 9). A branch merely being behind (with its required checks still green) does **not** block anything either.
+   Reflect this in your verdict: red CI, required checks that never ran, or merge conflicts each independently block a "Mergeable" verdict outright. **Pending/in-progress CI does not** — it doesn't turn a clean PR into "Needs changes"; it just marks the verdict as pending CI (see step 8). A branch merely being behind (with its required checks still green) does **not** block anything either.
 
-5. **Check the current model is the right fit** for this review. You know which model you are from your system context.
+5. **Read changed files** in the current codebase to understand the context around each change. This is critical for catching behavioral regressions. Skip vendored, generated, and lock files.
 
-   **Were you told which model to use? Then skip this step.** Whoever said so — the user on a hunch, an orchestrator that already ran the router — has decided. Don't second-guess it, don't check it, carry on to step 6. The one exception is a model you plainly aren't: told opus while running as sonnet is a bad spawn, not a judgement call, so stop and say so, as below.
-
-   Otherwise ask the router. Don't eyeball the diff for this:
-
-   ```bash
-   gh pr diff <number> --repo <repo> | jev-review-model
-   ```
-
-   It sizes the diff in code and asks [Jev](https://docs.typesafe.ai) whether the change is security-sensitive, architectural, and how much careful reasoning it demands. First line of output is the recommendation — `opus`, `sonnet`, or `either` — and the lines under it are the signals behind it.
-
-   - **`either`** → the diff is in the middle ground. Proceed on whatever model you're on.
-   - **`opus`**, and you are not Opus → you MUST stop and tell the user to switch to `/model opus`, then wait for their response before proceeding.
-   - **`sonnet`**, and you are Opus → you MUST stop and tell the user to switch to `/model sonnet`, then wait for their response before proceeding.
-
-   Quote the router's reasons when you report a mismatch, so the user can see why.
-
-   If `jev-review-model` isn't on `PATH` or fails (e.g. no `TYPESAFE_API_KEY` in this environment), say so in one line and fall back to judging it yourself: **Opus** if more than 20 files, more than ~500 lines, security-sensitive code (auth, crypto, permissions, data access), or architectural changes (new abstractions, major refactors, API contracts); **Sonnet** if 10 or fewer files, under ~200 lines, and none of those; otherwise carry on where you are.
-
-   Do not rationalize skipping this step or proceeding anyway because the PR seems tractable, time is short, or the cost seems low. If the model is a mismatch, stop. Do not continue the review under the current model. State the model mismatch plainly and wait for the user's response.
-
-   **Switching models requires a real human — it cannot be done programmatically mid-session.** Only a human can run `/model` in this session. So when this check triggers:
-   - **Halt and wait for an actual human.** Do not proceed on the current model, and do not treat your own follow-up turn as permission to continue.
-   - **An automated caller must not answer this prompt on the user's behalf.** If you were spawned/driven by an orchestrator or any non-human process (e.g. a Solo agent), that caller replying "yes, switch" does **not** change the model — the session stays on the wrong model and the review silently proceeds mismatched. A text answer is not a model switch.
-   - **If you are that orchestrator** (you spawned this review agent and it has stopped for a model switch): do **not** reply to it. Stop and tell the human that this specific PR review needs their input — they must open that agent's session and run `/model` themselves — then leave it parked until they do.
-
-6. **Read changed files** in the current codebase to understand the context around each change. This is critical for catching behavioral regressions. Skip vendored, generated, and lock files.
-
-7. **Analyze the changes.** The list below is what to look at, not a list of things to produce. Most of these will turn up nothing on most PRs; a category that turns up nothing produces nothing. Never manufacture an item to fill a heading.
+6. **Analyze the changes.** The list below is what to look at, not a list of things to produce. Most of these will turn up nothing on most PRs; a category that turns up nothing produces nothing. Never manufacture an item to fill a heading.
    - **Purpose** — If there's a linked issue, does this PR actually resolve it?
-   - **CI & mergeability** — Are required checks green *and actually run* (a branch merely being behind is fine, but not so far behind that required checks never ran), and does it merge without conflicts? Failures here (step 4) are blockers to report; a clean result is not reported (see step 9).
+   - **CI & mergeability** — Are required checks green *and actually run* (a branch merely being behind is fine, but not so far behind that required checks never ran), and does it merge without conflicts? Failures here (step 4) are blockers to report; a clean result is not reported (see step 8).
    - **Bugs** — Logic errors, null/undefined refs, off-by-one, race conditions, type mismatches
    - **Behavioral regressions** — Does this break existing functionality, contracts?
    - **Breaking changes** – Do APIs change? Are they backwards-compatible? Things like method signature changes are breaking. Unacceptable in a minor release.
    - **Security issues** — Injection, auth bypass, data exposure, XSS
    - **Missing tests** — Are new code paths tested? Are edge cases covered?
-   - **Reversibility (door type)** — Classify the PR as a **one-way door** or **two-way door** (see step 8). Decide this early, since it sets how hard to scrutinize everything else.
+   - **Reversibility (door type)** — Classify the PR as a **one-way door** or **two-way door** (see step 7). Decide this early, since it sets how hard to scrutinize everything else.
    - **Usefulness** – Is this PR even a good idea? Is it worth the effort?
    - **Consistency** – Does this follow the same style/pattern as existing code/features?
    - **Other concerns** — Performance, maintainability, missing localization
 
-8. **Classify the door type, then classify everything you found** as a Finding, an Observation, or a Highlight.
+7. **Classify the door type, then classify everything you found** as a Finding, an Observation, or a Highlight.
 
    **Door type — how hard is this to undo once shipped?**
    - **One-way door** — hard or impossible to revert cleanly once released. Users, integrators, or stored data come to depend on it. Examples: new or changed public API (methods, classes, config keys, events, hooks, routes, CLI flags, template tags), new user-facing features, anything documented, migrations and data shape changes, file/storage formats, serialized or cached formats, behavior others will build on.
@@ -131,7 +104,7 @@ The user may provide a PR number (e.g. `14263`). Parse from the user's message o
    - A trade-off, edge case, or piece of context the human should know even though nothing needs to happen.
 
    **Highlights — good and worth saying, with zero latent concern.** If your sentence is praise with no "but," no edge case, and no residual risk, it's a Highlight, not an Observation. Test: could you delete the sentence's second half without losing information? If there's nothing to lose, it's a Highlight. Examples of what belongs here, not in Observations: "this correctly handles X," "good test coverage of Y," "this is the right trade-off." Keep these terse — one line, no elaboration. Don't manufacture praise to populate this section; most reviews should have few, and an empty Highlights section is normal.
-   - Confirming clean/green CI or mergeability is **never** a Highlight or an Observation — step 4/9 already cover why: it's a silent precondition, not a finding worth narrating.
+   - Confirming clean/green CI or mergeability is **never** a Highlight or an Observation — step 4/8 already cover why: it's a silent precondition, not a finding worth narrating.
 
    Attribution edge cases:
    - **PR touches a line carrying a pre-existing bug** → Observation. Unless the PR makes it reachable, makes it worse, or this is plainly the moment to fix it — then Finding.
@@ -139,7 +112,7 @@ The user may provide a PR number (e.g. `14263`). Parse from the user's message o
    - **Pre-existing issues away from the diff** → don't report them at all. Only surface pre-existing code you had to read in order to review this PR, or that sits directly adjacent to the change. A PR review is not a codebase audit.
    - **A serious pre-existing problem (e.g. a security hole) in ground the PR touches** → report it as an Observation, plainly and without softening. The human decides whether it warrants its own issue. Don't promote it to a Finding because it's serious, and don't bury it because it isn't one.
 
-9. **Present the review.**
+8. **Present the review.**
 
    **Lead with the verdict.** The base verdict is binary — there is no middle:
    - **Mergeable** — no Findings, CI green and actually run, no conflicts.
@@ -170,7 +143,7 @@ The user may provide a PR number (e.g. `14263`). Parse from the user's message o
    Door: Two-way
    ```
 
-   The reason for the classification is not part of this line. In a scratchpad it goes at the end of the Summary (step 10); in the session, state it in one sentence after the verdict block.
+   The reason for the classification is not part of this line. In a scratchpad it goes at the end of the Summary (step 9); in the session, state it in one sentence after the verdict block.
 
    **Record the release type**, on its own line directly under the door type — the semver bump this PR would require if it shipped on its own:
 
@@ -184,19 +157,19 @@ The user may provide a PR number (e.g. `14263`). Parse from the user's message o
    - **Minor** — backwards-compatible additions: new features, new public API, config keys, events, hooks, deprecations.
    - **Major** — breaking changes: removed or changed public API (including signatures), changed defaults or behavior existing users rely on, required migrations or upgrade steps.
 
-   The highest applicable type wins. Judge by what the change does, not by the target branch — then compare the two: a Major PR targeting a branch that only ships minor/patch releases is a Critical finding (step 7's breaking-changes rule), and the line still says `Major`.
+   The highest applicable type wins. Judge by what the change does, not by the target branch — then compare the two: a Major PR targeting a branch that only ships minor/patch releases is a Critical finding (step 6's breaking-changes rule), and the line still says `Major`.
 
    **Then Findings**, as a numbered list (`1.`, `2.`, …) ordered by severity, so the user can refer to "Finding 3". File and line, what's wrong, suggested fix where you have one.
 
    **Then Observations**, as a numbered list (`1.`, `2.`, …, restarting at 1 — so the user can refer to "Observation 2"), one line each. No severity labels, no code blocks, no suggested-fix blocks. If an item needs more than a line to explain, it's probably a Finding; if it isn't, cut it.
 
-   **Then Highlights**, one line each, same formatting rules as Observations. Pure praise only — if a line has a latent concern attached, it belongs in Observations instead (step 8).
+   **Then Highlights**, one line each, same formatting rules as Observations. Pure praise only — if a line has a latent concern attached, it belongs in Observations instead (step 7).
 
    Omit any section entirely when it's empty. If all three are empty, say so — don't invent issues to fill space.
 
    Only report CI/mergeability when there's an actual problem (failing/never-ran checks, conflicts, blocked state) or when CI is pending (which the `, pending CI` verdict qualifier already communicates — a one-line note on which checks are still running is enough, no need to elaborate further). Step 4 is a check you perform, not content to output: when CI and mergeability are clean and complete, do not report on it at all — no "CI & Mergeability" header, no summary of which commands you ran or that N checks passed, no bullet list of what was verified. Passing, finished CI is a silent precondition for **Mergeable**, not a finding worth narrating.
 
-10. **When writing this review to a Solo scratchpad** — because you were asked to save it, or you're running under an orchestrator that expects one — use this exact structure, every time, so every review pad reads the same way:
+9. **When writing this review to a Solo scratchpad** — because you were asked to save it, or you're running under an orchestrator that expects one — use this exact structure, every time, so every review pad reads the same way:
 
     ```
     - Reviewed at: <short sha> - discussion through <ISO8601 timestamp>
@@ -205,7 +178,7 @@ The user may provide a PR number (e.g. `14263`). Parse from the user's message o
     - Branch: <head branch>
     - Target: <base branch>
     - URL: <PR URL>
-    - Review model: <model(s), as in step 9>
+    - Review model: <model(s), as in step 8>
     - Door: <One-way | Two-way>
     - Release: <Patch | Minor | Major>
     - Verdict: <✅ | 🔴> **<Mergeable | Needs changes>[, pending CI]**
@@ -222,15 +195,15 @@ The user may provide a PR number (e.g. `14263`). Parse from the user's message o
 
     ## Findings
 
-    1. <one numbered item per finding, as in step 9: severity, file and line, what's wrong, suggested fix where you have one>
+    1. <one numbered item per finding, as in step 8: severity, file and line, what's wrong, suggested fix where you have one>
 
     ## Observations
 
-    1. <one numbered item per observation, as in step 9: one line each, no severity labels>
+    1. <one numbered item per observation, as in step 8: one line each, no severity labels>
 
     ## Highlights
 
-    - <one bullet per highlight, as in step 9: one line each, pure praise only>
+    - <one bullet per highlight, as in step 8: one line each, pure praise only>
 
     ## <a specific heading, only if genuinely needed>
 
@@ -242,13 +215,13 @@ The user may provide a PR number (e.g. `14263`). Parse from the user's message o
     - **`Reviewed at` bullet**: `gh pr view <number> --repo <repo> --json headRefOid,updatedAt` — `headRefOid` truncated to 7 chars, `updatedAt` as the timestamp. Rewrite this line on every re-review; it's how staleness gets detected later (by a refresh sweep or otherwise). It stays the very first line of the body — that position is load-bearing, a refresh sweep reads only the first line to check staleness cheaply.
     - **`Branch`**: the PR's head branch (`headRefName`).
     - **`Target`**: the PR's base branch (`baseRefName`) — what it's merging into.
-    - **`Verdict`**: the same binary value decided in step 9, with the same `, pending CI` qualifier when it applies, bolded the same way step 9 bolds it, prefixed with ✅ for Mergeable or 🔴 for Needs changes — a metadata bullet here, not a heading, so it can be found without opening the body.
-    - **Verification performed**: at least one bullet, even when everything came back clean — this is the one place CI/mergeability gets reported now; step 9's "don't report it when clean" rule is for the in-session presentation only.
-    - **Findings / Observations / Highlights**: same content and the same omit-when-empty rule as step 9, just formatted as numbered items (Findings, Observations) or bullets (Highlights) instead of freeform paragraphs.
+    - **`Verdict`**: the same binary value decided in step 8, with the same `, pending CI` qualifier when it applies, bolded the same way step 8 bolds it, prefixed with ✅ for Mergeable or 🔴 for Needs changes — a metadata bullet here, not a heading, so it can be found without opening the body.
+    - **Verification performed**: at least one bullet, even when everything came back clean — this is the one place CI/mergeability gets reported now; step 8's "don't report it when clean" rule is for the in-session presentation only.
+    - **Findings / Observations / Highlights**: same content and the same omit-when-empty rule as step 8, just formatted as numbered items (Findings, Observations) or bullets (Highlights) instead of freeform paragraphs.
 
-11. **Do not make code changes** unless the user explicitly asks.
+10. **Do not make code changes** unless the user explicitly asks.
 
-12. **Never post anything to GitHub unless the request that started *this* review asked for it.** Default output is your findings in the session, nothing else — no `gh pr comment`, no `gh pr review`, no inline comments, no approving/requesting changes, no issue comments.
+11. **Never post anything to GitHub unless the request that started *this* review asked for it.** Default output is your findings in the session, nothing else — no `gh pr comment`, no `gh pr review`, no inline comments, no approving/requesting changes, no issue comments.
 
     Permission to post does **not** carry over. If the user asked you to post earlier in the session, that applied to that review only. A follow-up like "commits have been pushed, please re-review", "take another look", or "review again" is a request for a *fresh* review with **no** posting — treat it exactly as if it were the first thing said in the session. Same for an orchestrator or any automated caller re-triggering a review: a re-run is not an instruction to post.
 

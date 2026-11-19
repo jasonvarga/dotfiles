@@ -1,4 +1,4 @@
-Run the `review` skill on PR #{{number}} in {{repo}} (cwd {{pwd}}).{{modelClause}}
+Run the `review` skill on PR #{{number}} in {{repo}} (cwd {{pwd}}).
 
 {{scratchpad}}
 {{concern}}

@@ -21,7 +21,7 @@ const USAGE = `Usage: pr-orch <command> [options]
   reconcile [--apply]                    Archive pads / close agents of merged or closed PRs, then board
   sweep-plan [pr...] [--exclude n,n]     List board PRs with new commits or new discussion
   nudge <pr...>                          Print the re-review text for each PR's running agent, mark it pending
-  spawn <pr> --label "<2-5 words>" [--model opus|sonnet] [--concern "..."]
+  spawn <pr> --label "<2-5 words>" [--concern "..."]
   spawn <pr> --discuss --label "..."     Discussion-only agent on an existing review (full review if none)
   clear-pending <pr...>                  Forget a pending re-review request
 
@@ -262,19 +262,11 @@ function parsePad(content) {
         icon,
         sha: reviewed?.[1] ?? null,
         through: reviewed?.[2] ?? null,
-        model: field('Review model') ?? null,
     };
 }
 
 function shaMatch(a, b) {
     return Boolean(a && b) && (a.startsWith(b) || b.startsWith(a));
-}
-
-function normaliseModel(raw) {
-    const lower = (raw ?? '').toLowerCase();
-    if (lower.includes('opus')) return 'opus';
-    if (lower.includes('sonnet')) return 'sonnet';
-    return null;
 }
 
 // Pending re-review requests: set by spawn/nudge, cleared by board once the pad catches up.
@@ -724,28 +716,6 @@ function nudge(ctx, opts) {
     return board(ctx);
 }
 
-function pickModel(ctx, n, pr, meta, requested) {
-    const fromPad = normaliseModel(meta?.model);
-    if (fromPad) return { model: fromPad, source: `pad's Review model: ${meta.model}`, decided: true };
-
-    if (requested) {
-        const model = normaliseModel(requested);
-        if (!model) fail(`--model must be opus or sonnet, got ${requested}`);
-        return { model, source: 'requested', decided: true };
-    }
-
-    const router = run('bash', ['-c', 'set -o pipefail; gh pr diff "$1" --repo "$2" | jev-review-model', '_', String(n), ctx.repo], { allowFail: true });
-    const verdict = router.status === 0 ? router.stdout.trim().split('\n')[0].trim().toLowerCase() : '';
-    if (verdict === 'opus') return { model: 'opus', source: 'jev-review-model', decided: true };
-    if (verdict === 'sonnet' || verdict === 'either') return { model: 'sonnet', source: `jev-review-model: ${verdict}`, decided: true };
-
-    const lines = pr.additions + pr.deletions;
-    const model = lines > 500 || pr.changedFiles > 15 ? 'opus' : 'sonnet';
-    const why = (router.stderr || router.stdout || '').trim().split('\n')[0] || `exit ${router.status}`;
-
-    return { model, source: `size fallback, ${lines} lines / ${pr.changedFiles} files; router unavailable: ${why}`, decided: false };
-}
-
 function spawn(ctx, opts) {
     const [n, ...extra] = prNumbers(opts._);
     if (!n || extra.length) fail('spawn takes exactly one PR number');
@@ -756,7 +726,7 @@ function spawn(ctx, opts) {
         fail(`label "${label}" should be a plain 2-5 word topic under 32 chars, no PR number or #`);
     }
 
-    const pr = gh(['pr', 'view', String(n), '--repo', ctx.repo, '--json', 'state,title,headRefOid,additions,deletions,changedFiles']);
+    const pr = gh(['pr', 'view', String(n), '--repo', ctx.repo, '--json', 'state,title,headRefOid']);
     if (pr.state !== 'OPEN') fail(`#${n} is ${pr.state.toLowerCase()} — not spawning`);
 
     const live = running(listPrAgents(ctx).get(n));
@@ -766,8 +736,7 @@ function spawn(ctx, opts) {
     if (error) fail(`#${n}: ${error}`);
     const meta = pad ? parsePad(readPad(ctx, pad.id, 30).content) : null;
 
-    const choice = pickModel(ctx, n, pr, meta, opts.model);
-    const toolName = `Claude ${choice.model[0].toUpperCase()}${choice.model.slice(1)}`;
+    const toolName = 'Claude Opus';
     const tool = solo(['agents', 'list']).agentTools.find((t) => t.enabled && t.name === toolName);
     if (!tool) fail(`no enabled Solo agent tool named "${toolName}"`);
 
@@ -787,7 +756,6 @@ function spawn(ctx, opts) {
     } else {
         task = template('review-task', {
             ...vars,
-            modelClause: choice.decided ? ` Use ${choice.model} for this review — the model fit is already decided, so skip the model router.` : '',
             scratchpad: pad
                 ? template('pad-existing', { ...vars, padName: pad.name, padId: pad.id })
                 : template('pad-new', vars),
@@ -807,7 +775,7 @@ function spawn(ctx, opts) {
     const what = discuss
         ? `discussion agent, pad ${padUrl(ctx, pad)}`
         : `${opts.discuss ? 'no review yet, so a full review — arm the backstop' : 'review'}${pad ? `, catching up pad ${padUrl(ctx, pad)}` : ''}`;
-    console.log(`spawned #${n} → agent ${proc.id} "${proc.name}" on ${choice.model} (${choice.source}); ${what}`);
+    console.log(`spawned #${n} → agent ${proc.id} "${proc.name}"; ${what}`);
 
     return board(ctx);
 }

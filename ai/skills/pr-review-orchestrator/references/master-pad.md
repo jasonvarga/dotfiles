@@ -9,7 +9,6 @@ The script owns the pad's `## In-progress reviews` table and rewrites it on ever
 - the detected repo and project id
 - base branches other than the default, and which PRs target them
 - drafts that are tracked, and PRs excluded from sweeps (`sweep-plan --exclude` reads these from you)
-- model-router calibration for this repo — PRs where `jev-review-model` picked wrong, and what the diff looked like
 - `Last reconciled: <date>` and `Last refreshed: <date>`
 
 **Route a lesson before writing it:**

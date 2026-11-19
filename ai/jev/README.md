@@ -8,7 +8,7 @@ than generating prose. Skills and shell usage call these directly.
 
 | Command | What it does |
 | --- | --- |
-| `jev-review-model` | Reads a PR diff on stdin, prints `opus` / `sonnet` / `either` for which model should review it. `--json` for structured output. |
+| `jev-model-selection` | Reads a task description on stdin, recommends a model and effort level from `ai/models.json`. Used by the `model-selection` skill. |
 
 They need `TYPESAFE_API_KEY` in the environment; it lives in
 `zsh/bundles/private.zsh` (untracked).

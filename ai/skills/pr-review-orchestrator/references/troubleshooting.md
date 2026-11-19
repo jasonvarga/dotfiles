@@ -16,7 +16,6 @@ Treat every wake-up as "something may have finished" and run `board`, which only
 - **Agent running, nothing landed** → `get_process_output(process_id=...)` before anything else:
   - **Output shows a completed review** (or a sleep/API error after one) → the findings are still in its context. Send a short "your findings never reached the pad — write it now, including the `Verdict:` and `Reviewed at:` lines, then send your Review landed ping". Re-running the whole review would waste work it already did.
   - **Output is blank or it never started** → close it and `spawn` again.
-  - **Output shows it asking to switch models** → the model router parked it. Close it and respawn with `--model` set to the model it asked for. Record the near-miss in Notes as calibration.
   - **Parked on a permission prompt** → tell the user; don't answer it for them.
 - **It landed on a different sha** (a push arrived mid-review) → `board` accepts the current head too. If the head moved again since, run a sweep.
 
