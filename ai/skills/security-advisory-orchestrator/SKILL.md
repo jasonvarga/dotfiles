@@ -24,7 +24,7 @@ Run it from the repo checkout. It detects the Solo project, the repo and the mas
 
 | Reference | When |
 |---|---|
-| `references/master-pad.md` | Editing the pad's Notes |
+| `references/master-pad.md` | Editing the pad's Notes, or what the script owns in the pad |
 | `references/troubleshooting.md` | A row stays ⏳, or the script reports an ERROR |
 
 ## Read-only constraint
@@ -53,9 +53,35 @@ Agents are found by name. **Every advisory agent is named `GHSA-<short-id> - <la
 - **Agent relays a state change** — `GHSA-… update: published`, `closed`, `withdrawn` → `adv-orch reconcile --apply`. If the user hasn't actually changed the GHSA on GitHub yet, the script leaves the row; say so.
 - **Add an advisory** (only when the user gives a GHSA id or link) → `adv-orch spawn <GHSA>`. Add `--concern "…"` only for context the user stated. Agents always run on Opus. Then arm a backstop on yourself: `timer_fire_when_idle_all(processes=[<ids>], max_wait_ms=1800000, delivery_process_id=<you>, body="Backstop: <GHSA ids>")`. When it fires, `board`; a row still ⏳ → `references/troubleshooting.md`.
 - **Discuss an advisory** whose agent is gone ("open an agent for GHSA-…") → the same `adv-orch spawn <GHSA>`. With an existing pad, the script spawns a discussion agent that reads the pad and waits — no backstop needed. If the advisory already has a running agent, the script refuses; point the user at that agent, or `send_input` the user's message to it and relay the reply.
-- **Reconcile / "clean up" / "status report"** → `adv-orch reconcile --apply`. It archives pads and closes agents of published, closed or withdrawn GHSAs, and flags two Running agents on one advisory (ask which to keep; never close either unasked).
+- **Reconcile / "clean up" / "status report"** → `adv-orch reconcile --apply`. It archives pads and closes agents of published, closed or withdrawn GHSAs, prunes finished Fix plan entries, and flags two Running agents on one advisory (ask which to keep; never close either unasked).
+- **Plan decisions** → `adv-orch plan …` — see Fix plan below.
 
 A non-zero exit or an `ERROR` line means the script refused to guess — see `references/troubleshooting.md`. Never hand-edit the table to work around it.
+
+## Fix plan
+
+The master pad's `## Fix plan` section records how advisories get fixed and published: **fixes** (one unit of work, its version lines, the advisories it publishes, its local branch per line), **absorbed** reports (a duplicate, overlapping or internal report folded into a canonical GHSA — whether its reporter needs credit there, and whether to close it now or after the canonical one publishes) and **holds** (an advisory whose publication is deliberately waiting). It's YAML that `adv-orch plan` alone writes; never edit it by hand, and treat an `ERROR` about it like any other.
+
+Update the plan only when:
+
+- the user decides to group advisories into a fix, absorb one report into another, or hold one;
+- the user names a fix branch for a version line;
+- the user asks you to change the plan.
+
+After a `Draft landed` or `Verdict change` ping, if `board` shows the verdict as a duplicate of another GHSA or the pad lists `related` GHSAs, **propose** the `adv-orch plan absorb …` command (relation, credit, close) and wait — don't run it. Whether reports overlap enough to share a fix, and whose reporter gets credit, is the user's call.
+
+Commands (`adv-orch help` has the flags; every mutating one takes `--dry-run`):
+
+- `plan show`
+- `plan fix add <id> --label "…" --lines 5.x,6.x [--advisory <ghsa>]…`, `plan fix set <id> …`, `plan fix branch <id> --line 5.x --name <branch>` (or `--remove`), `plan fix rm <id>`
+- `plan absorb <ghsa> --into <ghsa> --relation duplicate|overlaps|internal [--credit] [--close now|after_publish]`, `plan unabsorb <ghsa>`
+- `plan hold <ghsa> "reason"`, `plan unhold <ghsa>`
+
+Fix ids are kebab-case slugs, and also the naming prefix for any Solo agent working on that fix: `<id>: <role>`.
+
+**Labels and hold reasons are neutral.** "Authorize CP tree endpoints", not which endpoint leaks what to whom. No exploit paths, no endpoint-plus-impact, no severity — the master pad is long-lived and widely read, same as Notes.
+
+Branches in the plan are local names. Nothing here pushes, opens a PR, or touches GitHub; the read-only constraint above is unchanged. Once a fix has at least one advisory and every GHSA it mentions is published, closed or withdrawn, `reconcile --apply` drops the fix together with the entries absorbed into it. An absorbed entry whose target is in a fix only goes with that fix. One whose target is in no fix is dropped once both are finished, and a hold once its GHSA is.
 
 ## Output discipline: state, not substance
 

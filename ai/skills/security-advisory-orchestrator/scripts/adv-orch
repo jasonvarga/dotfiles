@@ -14,6 +14,16 @@ const PENDING = '⏳';
 const ICONS = ['📝', '❌', PENDING];
 const ACTIVE_STATES = new Set(['triage', 'draft']);
 const AGENT_TOOL = 'Claude Opus';
+const DONE_STATES = new Set(['published', 'closed', 'withdrawn']);
+const PLAN_HEADING = '## Fix plan';
+const PLAN_PROSE = 'Maintained by `adv-orch plan` — don\'t edit by hand.';
+const RELATIONS = ['duplicate', 'overlaps', 'internal'];
+const CLOSES = ['now', 'after_publish'];
+const GHSA_RE = /^GHSA-[a-z0-9]{4}-[a-z0-9]{4}-[a-z0-9]{4}$/;
+const SLUG_RE = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
+const VERSION_LINE_RE = /^[0-9A-Za-z][0-9A-Za-z._-]*$/;
+const BRANCH_RE = /^(?!-)(?!.*\.\.)(?!.*\/\/)(?!.*\.lock$)[A-Za-z0-9._\/-]+(?<![./])$/;
+const LABEL_MAX = 100;
 
 const USAGE = `Usage: adv-orch <command> [options]
 
@@ -22,12 +32,35 @@ const USAGE = `Usage: adv-orch <command> [options]
   spawn <ghsa> [--concern "..."]
                                          Analysis agent, or a discussion agent if the advisory already has a pad
 
+  plan show                              Print the master pad's Fix plan
+  plan fix add <id> --label "..." --lines 5.x,6.x [--advisory <ghsa>]...
+  plan fix set <id> [--label "..."] [--lines ...] [--add-advisory <ghsa>]... [--remove-advisory <ghsa>]...
+  plan fix branch <id> --line 5.x (--name <branch> | --remove)
+  plan fix rm <id>
+  plan absorb <ghsa> --into <ghsa> --relation duplicate|overlaps|internal [--credit] [--close now|after_publish]
+                                         --close defaults to now for duplicate, after_publish otherwise
+  plan unabsorb <ghsa>
+  plan hold <ghsa> "reason"
+  plan unhold <ghsa>
+                                         Every mutating plan command takes --dry-run (prints the resulting YAML, writes nothing)
+
 Global: --project-id <id> overrides project detection.`;
 
 class Fail extends Error {}
 
+class Refusal extends Fail {
+    constructor(lines) {
+        super(lines.join('; '));
+        this.lines = lines;
+    }
+}
+
 function fail(message) {
     throw new Fail(message);
+}
+
+function refuse(...lines) {
+    throw new Refusal(lines);
 }
 
 function run(cmd, args, { input, allowFail = false } = {}) {
@@ -93,7 +126,8 @@ function gh(args) {
 // Context
 
 function parseArgs(argv) {
-    const booleans = new Set(['apply', 'dry-run', 'help']);
+    const booleans = new Set(['apply', 'dry-run', 'help', 'credit', 'remove']);
+    const lists = new Set(['advisory', 'add-advisory', 'remove-advisory']);
     const opts = { _: [] };
 
     for (let i = 0; i < argv.length; i++) {
@@ -108,7 +142,8 @@ function parseArgs(argv) {
         } else {
             const value = inline ?? argv[++i];
             if (value === undefined) fail(`--${name} needs a value`);
-            opts[name] = value;
+            if (lists.has(name)) opts[name] = [...(opts[name] ?? []), ...value.split(',').map((v) => v.trim()).filter(Boolean)];
+            else opts[name] = value;
         }
     }
 
@@ -273,7 +308,9 @@ function parseVerdict(content) {
         else if (/\bvalid\b/i.test(verdict)) icon = '📝';
     }
 
-    return { verdict, icon, text: verdict ? verdict.replace(/^(📝|❌)\s*/u, '').replace(/\*\*/g, '') : null };
+    const related = content.match(/^[ \t]*(?:[-*][ \t]*)?Related:[ \t]*(.+)$/mi)?.[1].match(/GHSA-[a-z0-9]{4}-[a-z0-9]{4}-[a-z0-9]{4}/gi)?.map(ghsaId) ?? [];
+
+    return { verdict, icon, related, text: verdict ? verdict.replace(/^(📝|❌)\s*/u, '').replace(/\*\*/g, '') : null };
 }
 
 // Master pad
@@ -370,6 +407,386 @@ function writeMaster(ctx, master, transform) {
     fail('master pad kept changing under the write — try again');
 }
 
+// Fix plan: the `## Fix plan` section holds one ```yaml block. This script is its only writer,
+// so it emits a fixed schema and parses back only that subset.
+
+function emptyPlan() {
+    return { fixes: [], absorbed: {}, holds: {} };
+}
+
+const YAML_RESERVED = /^(?:true|false|yes|no|on|off|y|n|null|~|[-+]?\.(?:inf|nan)|[-+]?[0-9][0-9_]*(?:\.[0-9_]*)?(?:e[-+]?[0-9]+)?|[-+]?\.[0-9].*|0x[0-9a-f]+|0o?[0-7]+|\d{4}-\d\d?-\d\d?.*)$/i;
+
+function yamlScalar(value, flow = false) {
+    const text = String(value);
+    const plain = flow ? /^[A-Za-z0-9._/-]+$/ : /^[A-Za-z0-9(][A-Za-z0-9 ._/(),'+&-]*$/;
+    if (plain.test(text) && !text.endsWith(' ') && !YAML_RESERVED.test(text)) return text;
+    return JSON.stringify(text);
+}
+
+function compareLines(a, b) {
+    return a.localeCompare(b, 'en', { numeric: true });
+}
+
+function normalizePlan(plan) {
+    for (const fix of plan.fixes) {
+        fix.lines = [...new Set(fix.lines)].sort(compareLines);
+        fix.advisories = [...new Set(fix.advisories)].sort();
+        fix.branches.sort((a, b) => compareLines(a.line, b.line));
+    }
+    return plan;
+}
+
+function emitPlan(plan) {
+    const s = yamlScalar;
+    const list = (items) => `[${items.map((i) => s(i, true)).join(', ')}]`;
+    const out = [];
+
+    if (!plan.fixes.length) out.push('fixes: []');
+    else out.push('fixes:');
+    for (const fix of plan.fixes) {
+        out.push(`  - id: ${s(fix.id)}`, `    label: ${s(fix.label)}`, `    lines: ${list(fix.lines)}`, `    advisories: ${list(fix.advisories)}`);
+        if (!fix.branches.length) out.push('    branches: []');
+        else out.push('    branches:');
+        for (const b of fix.branches) out.push(`      - line: ${s(b.line)}`, `        name: ${s(b.name)}`);
+    }
+
+    const absorbed = Object.keys(plan.absorbed).sort();
+    if (absorbed.length) out.push('absorbed:');
+    for (const id of absorbed) {
+        const e = plan.absorbed[id];
+        out.push(`  ${id}:`, `    into: ${e.into}`, `    relation: ${e.relation}`, `    credit: ${e.credit ? 'true' : 'false'}`, `    close: ${e.close}`);
+    }
+
+    const holds = Object.keys(plan.holds).sort();
+    if (holds.length) out.push('holds:');
+    for (const id of holds) out.push(`  ${id}: ${s(plan.holds[id])}`);
+
+    return out;
+}
+
+function parsePlanYaml(text) {
+    const plan = emptyPlan();
+    const seen = new Set();
+    let lineNo = 0;
+    let section = null;
+    let fix = null;
+    let branchesOpen = false;
+    let branch = null;
+    let entry = null;
+
+    const bad = (why) => refuse(`master pad's "${PLAN_HEADING}" YAML, line ${lineNo}: ${why} — it was hand-edited into a shape adv-orch can't read; restore the documented format (adv-orch plan is its only writer)`);
+
+    const scalar = (raw) => {
+        const v = raw.trim();
+        if (!v) bad('empty value');
+        if (v.startsWith('"')) {
+            try {
+                const parsed = JSON.parse(v);
+                if (typeof parsed === 'string') return parsed;
+            } catch {}
+            bad(`can't read quoted value ${v}`);
+        }
+        if (v.startsWith("'")) {
+            const m = v.match(/^'((?:[^']|'')*)'$/);
+            if (!m) bad(`can't read quoted value ${v}`);
+            return m[1].replace(/''/g, "'");
+        }
+        if (/^[[\]{}&*!|>%@`#,]/.test(v) || / #|: /.test(v) || v.endsWith(':')) bad(`unsupported value ${v}`);
+        return v;
+    };
+
+    const flowList = (raw) => {
+        const m = raw.trim().match(/^\[(.*)\]$/);
+        if (!m) bad(`expected a [..] list, got ${raw}`);
+        const body = m[1];
+        const items = [];
+        let i = 0;
+        const skip = () => { while (body[i] === ' ') i++; };
+        skip();
+        while (i < body.length) {
+            let j;
+            if (body[i] === '"') {
+                j = i + 1;
+                while (j < body.length && body[j] !== '"') j += body[j] === '\\' ? 2 : 1;
+                if (j >= body.length) bad('unterminated quote in list');
+                j++;
+            } else {
+                j = body.indexOf(',', i);
+                if (j === -1) j = body.length;
+            }
+            items.push(scalar(body.slice(i, j)));
+            i = j;
+            skip();
+            if (i < body.length) {
+                if (body[i] !== ',') bad('malformed list');
+                i++;
+                skip();
+            }
+        }
+        return items;
+    };
+
+    const keyValue = (body) => {
+        const m = body.match(/^([A-Za-z_]+):(?:[ ]+(.*))?$/);
+        if (!m) bad(`expected "key: value", got ${JSON.stringify(body)}`);
+        return [m[1], m[2] ?? ''];
+    };
+
+    const put = (obj, key, value, allowed) => {
+        if (!allowed.includes(key)) bad(`unknown key "${key}"`);
+        if (key in obj) bad(`duplicate key "${key}"`);
+        obj[key] = value;
+    };
+
+    const fixKey = (body) => {
+        const [key, value] = keyValue(body);
+        branchesOpen = false;
+        branch = null;
+        if (key === 'branches') {
+            if (value === '[]') put(fix, key, [], ['branches']);
+            else if (value === '') {
+                put(fix, key, [], ['branches']);
+                branchesOpen = true;
+            } else bad('branches must be a list of { line, name }');
+            return;
+        }
+        put(fix, key, ['lines', 'advisories'].includes(key) ? flowList(value) : scalar(value), ['id', 'label', 'lines', 'advisories']);
+    };
+
+    const branchKey = (body) => {
+        const [key, value] = keyValue(body);
+        put(branch, key, scalar(value), ['line', 'name']);
+    };
+
+    for (const [index, raw] of text.split('\n').entries()) {
+        lineNo = index + 1;
+        if (!raw.trim()) continue;
+        const lead = raw.match(/^\s*/)[0];
+        if (lead.includes('\t')) bad('tab indentation');
+        const indent = lead.length;
+        const body = raw.trim();
+
+        if (indent === 0) {
+            const [key, value] = keyValue(body);
+            if (!['fixes', 'absorbed', 'holds'].includes(key)) bad(`unknown top-level key "${key}"`);
+            if (seen.has(key)) bad(`duplicate "${key}"`);
+            seen.add(key);
+            if (value && value !== (key === 'fixes' ? '[]' : '{}')) bad(`unexpected value after "${key}:"`);
+            section = value ? null : key;
+            fix = branch = entry = null;
+            branchesOpen = false;
+            continue;
+        }
+
+        if (section === 'fixes') {
+            if (indent === 2 && body.startsWith('- ')) {
+                fix = {};
+                plan.fixes.push(fix);
+                fixKey(body.slice(2));
+                continue;
+            }
+            if (indent === 4 && fix) {
+                fixKey(body);
+                continue;
+            }
+            if (indent === 6 && body.startsWith('- ') && branchesOpen) {
+                branch = {};
+                fix.branches.push(branch);
+                branchKey(body.slice(2));
+                continue;
+            }
+            if (indent === 8 && branch) {
+                branchKey(body);
+                continue;
+            }
+        }
+
+        if (section === 'absorbed') {
+            const m = body.match(/^(GHSA-[^:\s]+):$/);
+            if (indent === 2 && m) {
+                if (m[1] in plan.absorbed) bad(`${m[1]} absorbed twice`);
+                entry = plan.absorbed[m[1]] = {};
+                continue;
+            }
+            if (indent === 4 && entry) {
+                const [key, value] = keyValue(body);
+                let v = scalar(value);
+                if (key === 'credit') {
+                    if (!['true', 'false'].includes(v)) bad('credit must be true or false');
+                    v = v === 'true';
+                }
+                put(entry, key, v, ['into', 'relation', 'credit', 'close']);
+                continue;
+            }
+        }
+
+        if (section === 'holds' && indent === 2) {
+            const m = body.match(/^(GHSA-[^:\s]+):[ ]+(.+)$/);
+            if (m) {
+                if (m[1] in plan.holds) bad(`${m[1]} held twice`);
+                plan.holds[m[1]] = scalar(m[2]);
+                continue;
+            }
+        }
+
+        bad(`unexpected line ${JSON.stringify(body)}`);
+    }
+
+    lineNo = 0;
+    for (const f of plan.fixes) {
+        for (const key of ['id', 'label', 'lines', 'advisories']) if (!(key in f)) bad(`fix ${f.id ?? '?'} has no "${key}"`);
+        f.branches ??= [];
+        for (const b of f.branches) if (!b.line || !b.name) bad(`fix ${f.id} has a branch without line or name`);
+    }
+    for (const [id, e] of Object.entries(plan.absorbed)) {
+        for (const key of ['into', 'relation', 'credit', 'close']) if (!(key in e)) bad(`absorbed ${id} has no "${key}"`);
+    }
+
+    return plan;
+}
+
+function planSection(content) {
+    const lines = content.split('\n');
+    const starts = lines.flatMap((l, i) => (l.trim() === PLAN_HEADING ? [i] : []));
+    if (!starts.length) return null;
+    if (starts.length > 1) refuse(`master pad has ${starts.length} "${PLAN_HEADING}" headings — hand-edited; merge them back into one`);
+
+    const start = starts[0];
+    const fences = [];
+    let end = lines.length;
+    for (let i = start + 1; i < lines.length; i++) {
+        if (/^\s*(```|~~~)/.test(lines[i])) {
+            fences.push(i);
+            continue;
+        }
+        if (fences.length % 2 === 0 && /^#{1,2}\s/.test(lines[i])) {
+            end = i;
+            break;
+        }
+    }
+
+    if (fences.length !== 2 || lines[fences[0]].trim() !== '```yaml' || lines[fences[1]].trim() !== '```') {
+        refuse(`master pad's "${PLAN_HEADING}" section must hold exactly one \`\`\`yaml block — it was hand-edited; restore the documented format`);
+    }
+
+    return { start, end, yaml: lines.slice(fences[0] + 1, fences[1]).join('\n') };
+}
+
+function readPlan(content) {
+    const at = content ? planSection(content) : null;
+    return at ? parsePlanYaml(at.yaml) : emptyPlan();
+}
+
+function withPlan(content, plan) {
+    const section = [PLAN_HEADING, '', PLAN_PROSE, '', '```yaml', ...emitPlan(normalizePlan(plan)), '```'];
+    const lines = content.split('\n');
+    const at = planSection(content);
+    let before;
+    let after;
+
+    if (at) {
+        before = lines.slice(0, at.start);
+        after = lines.slice(at.end);
+    } else {
+        const [, end] = sectionBounds(lines);
+        before = lines.slice(0, end);
+        after = lines.slice(end);
+    }
+    while (before.length && before.at(-1).trim() === '') before.pop();
+
+    return [...before, '', ...section, '', ...after].join('\n');
+}
+
+function planProblems(plan, advisories) {
+    const problems = [];
+    const owner = new Map();
+    const fixIds = new Set();
+    const checked = new Set();
+    const ghsa = (id, where) => {
+        if (!GHSA_RE.test(id)) problems.push(`${where}: "${id}" isn't a full GHSA id (lowercase after GHSA-)`);
+        else if (advisories && !advisories.byId.has(id) && !checked.has(id)) problems.push(`${where}: ${id} not found in the repo's security advisories`);
+        checked.add(id);
+    };
+    const text = (value, where, max) => {
+        if (!oneLine(value)) problems.push(`${where} is empty`);
+        else if (/[\r\n]/.test(value)) problems.push(`${where} must be one line`);
+        else if (value.length > max) problems.push(`${where} is over ${max} characters — keep it short and neutral`);
+    };
+
+    for (const fix of plan.fixes) {
+        const where = `fix ${fix.id}`;
+        if (!SLUG_RE.test(fix.id)) problems.push(`fix id "${fix.id}" isn't kebab-case`);
+        if (fixIds.has(fix.id)) problems.push(`fix id ${fix.id} is used twice`);
+        fixIds.add(fix.id);
+        text(fix.label, `${where} label`, LABEL_MAX);
+        if (!fix.lines.length) problems.push(`${where} needs at least one version line`);
+        for (const line of fix.lines) if (!VERSION_LINE_RE.test(line)) problems.push(`${where}: "${line}" isn't a version line like 5.x`);
+
+        for (const id of fix.advisories) {
+            ghsa(id, where);
+            if (owner.has(id) && owner.get(id) !== fix.id) problems.push(`${id} is in fix ${owner.get(id)} and fix ${fix.id} — an advisory belongs to at most one fix`);
+            owner.set(id, fix.id);
+        }
+
+        const branchLines = new Set();
+        for (const b of fix.branches) {
+            if (!fix.lines.includes(b.line)) problems.push(`${where}: branch ${b.name} is on ${b.line}, which isn't in its lines (${fix.lines.join(', ')})`);
+            if (branchLines.has(b.line)) problems.push(`${where} has two branches on ${b.line}`);
+            branchLines.add(b.line);
+            if (!BRANCH_RE.test(b.name)) problems.push(`${where}: "${b.name}" isn't a valid branch name`);
+        }
+    }
+
+    for (const [id, e] of Object.entries(plan.absorbed)) {
+        const where = `absorbed ${id}`;
+        ghsa(id, where);
+        ghsa(e.into, `${where} into`);
+        if (e.into === id) problems.push(`${where} can't be absorbed into itself`);
+        if (plan.absorbed[e.into]) problems.push(`${where}: target ${e.into} is itself absorbed (into ${plan.absorbed[e.into].into}) — point it at that instead`);
+        if (owner.has(id)) problems.push(`${where} is also a canonical advisory of fix ${owner.get(id)} — remove it from the fix first`);
+        if (!RELATIONS.includes(e.relation)) problems.push(`${where}: relation must be ${RELATIONS.join(' | ')}`);
+        if (!CLOSES.includes(e.close)) problems.push(`${where}: close must be ${CLOSES.join(' | ')}`);
+        if (typeof e.credit !== 'boolean') problems.push(`${where}: credit must be true or false`);
+    }
+
+    for (const [id, reason] of Object.entries(plan.holds)) {
+        ghsa(id, `hold ${id}`);
+        text(reason, `hold ${id} reason`, LABEL_MAX * 2);
+    }
+
+    return problems;
+}
+
+function prunePlan(plan, advisories) {
+    const state = (id) => advisories.byId.get(id)?.state;
+    const finished = (id) => DONE_STATES.has(state(id));
+    const pruned = [];
+
+    plan.fixes = plan.fixes.filter((fix) => {
+        const absorbed = Object.keys(plan.absorbed).filter((id) => fix.advisories.includes(plan.absorbed[id].into));
+        const all = [...fix.advisories, ...absorbed];
+        if (!fix.advisories.length || !all.every(finished)) return true;
+        for (const id of absorbed) delete plan.absorbed[id];
+        pruned.push(`drop fix ${fix.id} (${all.map((id) => `${id} ${state(id)}`).join(', ')})`);
+        return false;
+    });
+
+    const inFix = new Set(plan.fixes.flatMap((fix) => fix.advisories));
+    for (const [id, e] of Object.entries(plan.absorbed)) {
+        if (inFix.has(e.into) || !finished(id) || !finished(e.into)) continue;
+        delete plan.absorbed[id];
+        pruned.push(`drop absorbed ${id} → ${e.into} (${state(id)}, ${state(e.into)})`);
+    }
+
+    for (const id of Object.keys(plan.holds)) {
+        if (!finished(id)) continue;
+        delete plan.holds[id];
+        pruned.push(`drop hold ${id} (${state(id)})`);
+    }
+
+    return pruned;
+}
+
 // Commands
 
 function board(ctx, opts = {}) {
@@ -414,7 +831,7 @@ function board(ctx, opts = {}) {
                 continue;
             }
             icon = meta.icon;
-            verdicts.set(id, meta.text);
+            verdicts.set(id, meta.related.length ? `${meta.text}; related ${meta.related.join(', ')}` : meta.text);
         } else {
             const agent = running(agents.byId.get(id))[0];
             waiting.push(`⏳ ${id}: agent ${agent.id} running, no pad yet`);
@@ -499,11 +916,224 @@ function reconcile(ctx, opts) {
         lines.push(`WARN ${id} has ${live.length} running agents: ${who} (oldest first) — not closed, ask which to keep`);
     }
 
+    let planExit = 0;
+    let pruned = [];
+    const master = findMaster(ctx, { create: false });
+    try {
+        if (master && planSection(master.content)) {
+            pruned = prunePlan(readPlan(master.content), advisories);
+            lines.push(...pruned.map((p) => `Fix plan: ${p}`));
+            if (opts.apply && pruned.length) {
+                writeMaster(ctx, master, (content) => {
+                    const next = readPlan(content);
+                    prunePlan(next, advisories);
+                    return withPlan(content, next);
+                });
+            }
+        }
+    } catch (e) {
+        if (!(e instanceof Refusal)) throw e;
+        lines.push(...e.lines.map((l) => `ERROR ${l} — Fix plan not pruned`));
+        planExit = 2;
+    }
+
     const verb = opts.apply ? 'reconcile' : 'reconcile (plan only — rerun with --apply)';
-    console.log(`${verb}: ${done.length ? `${done.length} published/closed/withdrawn` : 'nothing to clean up'}`);
+    const counts = [
+        done.length ? `${done.length} published/closed/withdrawn` : '',
+        pruned.length ? `${pruned.length} Fix plan entr${pruned.length > 1 ? 'ies' : 'y'} done` : '',
+    ].filter(Boolean);
+    console.log(`${verb}: ${counts.length ? counts.join(', ') : 'nothing to clean up'}`);
     if (lines.length) console.log(lines.join('\n'));
 
-    return board(ctx, { 'mark-reconciled': opts.apply });
+    return Math.max(planExit, board(ctx, { 'mark-reconciled': opts.apply }));
+}
+
+function planShow(ctx) {
+    const master = findMaster(ctx, { create: false });
+    const at = master ? planSection(master.content) : null;
+    if (!at) {
+        console.log(`no Fix plan yet${master ? ` — ${padUrl(ctx, master)}` : ''}`);
+        return 0;
+    }
+
+    const problems = planProblems(parsePlanYaml(at.yaml));
+    console.log(`Fix plan — ${padUrl(ctx, master)}`);
+    console.log(at.yaml);
+    for (const problem of problems) console.log(`WARN ${problem}`);
+
+    return 0;
+}
+
+function planChange(sub, args, opts) {
+    const need = (name) => {
+        if (opts[name] === undefined || opts[name] === '') refuse(`plan ${sub}: --${name} is required`);
+        return opts[name];
+    };
+    const one = (what) => {
+        if (args.length !== 1) refuse(`plan ${sub} takes exactly one ${what}`);
+        return args[0];
+    };
+    const lines = (value) => value.split(',').map((l) => l.trim()).filter(Boolean);
+    const findFix = (plan, id) => plan.fixes.find((f) => f.id === id) ?? refuse(`no fix "${id}" in the plan`);
+
+    if (sub === 'fix') {
+        const [action, ...rest] = args;
+        args = rest;
+        sub = `fix ${action ?? ''}`.trim();
+
+        if (action === 'add') {
+            const id = one('fix id');
+            const label = oneLine(need('label'));
+            const versions = lines(need('lines'));
+            const advisories = (opts.advisory ?? []).map(ghsaId);
+            return (plan) => {
+                if (plan.fixes.some((f) => f.id === id)) refuse(`fix ${id} already exists — use plan fix set`);
+                plan.fixes.push({ id, label, lines: versions, advisories, branches: [] });
+                return `added fix ${id}`;
+            };
+        }
+
+        if (action === 'set') {
+            const id = one('fix id');
+            const adding = (opts['add-advisory'] ?? []).map(ghsaId);
+            const removing = (opts['remove-advisory'] ?? []).map(ghsaId);
+            if (opts.label === undefined && opts.lines === undefined && !adding.length && !removing.length) {
+                refuse('plan fix set needs at least one of --label, --lines, --add-advisory, --remove-advisory');
+            }
+            return (plan) => {
+                const fix = findFix(plan, id);
+                const changed = [];
+                if (opts.label !== undefined) {
+                    fix.label = oneLine(opts.label);
+                    changed.push('label');
+                }
+                if (opts.lines !== undefined) {
+                    fix.lines = lines(opts.lines);
+                    changed.push('lines');
+                }
+                for (const ghsa of removing) {
+                    if (!fix.advisories.includes(ghsa)) refuse(`${ghsa} isn't in fix ${id}`);
+                    fix.advisories = fix.advisories.filter((a) => a !== ghsa);
+                    changed.push(`-${ghsa}`);
+                }
+                for (const ghsa of adding) {
+                    if (fix.advisories.includes(ghsa)) refuse(`${ghsa} is already in fix ${id}`);
+                    fix.advisories.push(ghsa);
+                    changed.push(`+${ghsa}`);
+                }
+                return `fix ${id}: ${changed.join(', ')}`;
+            };
+        }
+
+        if (action === 'branch') {
+            const id = one('fix id');
+            const line = need('line');
+            if (opts.remove && opts.name !== undefined) refuse('plan fix branch takes --name or --remove, not both');
+            const name = opts.remove ? null : need('name');
+            return (plan) => {
+                const fix = findFix(plan, id);
+                const existing = fix.branches.find((b) => b.line === line);
+                if (opts.remove) {
+                    if (!existing) refuse(`fix ${id} has no branch on ${line}`);
+                    fix.branches = fix.branches.filter((b) => b !== existing);
+                    return `fix ${id}: removed ${line} branch ${existing.name}`;
+                }
+                const was = existing?.name;
+                if (existing) existing.name = name;
+                else fix.branches.push({ line, name });
+                return `fix ${id}: ${line} branch ${name}${was && was !== name ? ` (was ${was})` : ''}`;
+            };
+        }
+
+        if (action === 'rm') {
+            const id = one('fix id');
+            return (plan) => {
+                findFix(plan, id);
+                plan.fixes = plan.fixes.filter((f) => f.id !== id);
+                return `removed fix ${id}`;
+            };
+        }
+
+        refuse(`unknown plan fix action "${action ?? ''}" — add, set, branch or rm`);
+    }
+
+    if (sub === 'absorb') {
+        const id = ghsaId(one('GHSA id'));
+        const into = ghsaId(need('into'));
+        const relation = need('relation');
+        if (!RELATIONS.includes(relation)) refuse(`--relation must be ${RELATIONS.join(' | ')}`);
+        const close = opts.close ?? (relation === 'duplicate' ? 'now' : 'after_publish');
+        if (!CLOSES.includes(close)) refuse(`--close must be ${CLOSES.join(' | ')}`);
+        const credit = Boolean(opts.credit);
+        return (plan) => {
+            const verb = plan.absorbed[id] ? 'updated' : 'absorbed';
+            plan.absorbed[id] = { into, relation, credit, close };
+            return `${verb} ${id} into ${into} (${relation}, ${credit ? 'credit' : 'no credit'}, close ${close})`;
+        };
+    }
+
+    if (sub === 'unabsorb') {
+        const id = ghsaId(one('GHSA id'));
+        return (plan) => {
+            if (!plan.absorbed[id]) refuse(`${id} isn't absorbed`);
+            delete plan.absorbed[id];
+            return `unabsorbed ${id}`;
+        };
+    }
+
+    if (sub === 'hold') {
+        if (args.length < 2) refuse('plan hold takes a GHSA id and a reason');
+        const id = ghsaId(args[0]);
+        const reason = oneLine(args.slice(1).join(' '));
+        return (plan) => {
+            const verb = plan.holds[id] ? 'updated hold on' : 'held';
+            plan.holds[id] = reason;
+            return `${verb} ${id}`;
+        };
+    }
+
+    if (sub === 'unhold') {
+        const id = ghsaId(one('GHSA id'));
+        return (plan) => {
+            if (!(id in plan.holds)) refuse(`${id} isn't held`);
+            delete plan.holds[id];
+            return `unheld ${id}`;
+        };
+    }
+
+    refuse(`unknown plan command "${sub}" — show, fix, absorb, unabsorb, hold or unhold`);
+}
+
+function plan(ctx, opts) {
+    const [sub, ...args] = opts._;
+    if (!sub || sub === 'show') return planShow(ctx);
+
+    const change = planChange(sub, args, opts);
+    const advisories = listAdvisories(ctx);
+    let summary;
+
+    const apply = (content) => {
+        const next = readPlan(content);
+        summary = change(next);
+        normalizePlan(next);
+        const problems = planProblems(next, advisories);
+        if (problems.length) refuse(...problems);
+        return next;
+    };
+
+    if (opts['dry-run']) {
+        const master = findMaster(ctx, { create: false });
+        const next = apply(master?.content);
+        console.log(`plan (dry run, not written): ${summary}`);
+        console.log(emitPlan(next).join('\n'));
+        return 0;
+    }
+
+    const master = findMaster(ctx, { create: true });
+    const written = writeMaster(ctx, master, (content) => withPlan(content, apply(content)));
+    console.log(`plan: ${summary} — ${padUrl(ctx, written)}`);
+
+    return 0;
 }
 
 function template(name, vars) {
@@ -558,7 +1188,7 @@ function main() {
         return 0;
     }
 
-    const commands = { board, reconcile, spawn };
+    const commands = { board, reconcile, spawn, plan };
     if (!commands[command]) fail(`unknown command "${command}"\n\n${USAGE}`);
 
     run('solo', ['--version']);
@@ -570,6 +1200,11 @@ try {
     process.exitCode = main();
 } catch (e) {
     if (!(e instanceof Fail)) throw e;
-    console.error(`adv-orch: ${e.message}`);
-    process.exitCode = 1;
+    if (e instanceof Refusal) {
+        for (const line of e.lines) console.log(`ERROR ${line}`);
+        process.exitCode = 2;
+    } else {
+        console.error(`adv-orch: ${e.message}`);
+        process.exitCode = 1;
+    }
 }

@@ -38,3 +38,10 @@ The script leaves that row as it was and exits non-zero rather than guess.
 ## An agent wrote to GitHub
 
 It shouldn't — the constraint leads its task. If it happens anyway, tell the user immediately and plainly, with what was written and where. Don't try to undo it yourself; reverting a GHSA state change is its own write.
+
+## `ERROR` lines from `plan`
+
+`plan` writes nothing when it prints `ERROR`.
+
+- **A rule broken by the change** (advisory already in another fix, target itself absorbed, branch line not in the fix's lines, GHSA not in the repo) → tell the user what conflicts; the fix is usually a second `plan` command first (e.g. `plan fix set <id> --remove-advisory …`).
+- **`hand-edited into a shape adv-orch can't read`** or **`must hold exactly one ```yaml block`** → someone edited the `## Fix plan` section by hand. Tell the user; don't patch the YAML yourself. `reconcile` skips pruning until it's fixed.

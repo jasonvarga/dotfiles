@@ -1,6 +1,11 @@
 # Master pad Notes
 
-The script owns the pad's `## Open advisories` table and rewrites it on every `board` run — never edit the table by hand. It also stamps `Last reconciled` (`reconcile --apply`). Everything else in the pad is yours: the short preamble and the `## Notes` section.
+The script owns two sections of the pad, and you never edit either by hand:
+
+- `## Open advisories` — the table, rewritten on every `board` run.
+- `## Fix plan` — a fenced YAML block written only by `adv-orch plan …` and pruned by `reconcile --apply`. The script creates it on first write, between the table and Notes. If it reports the section was hand-edited, tell the user rather than patching the YAML yourself.
+
+It also stamps `Last reconciled` (`reconcile --apply`). Everything else in the pad is yours: the short preamble and the `## Notes` section.
 
 ## Notes section
 
@@ -8,7 +13,7 @@ The script owns the pad's `## Open advisories` table and rewrites it on every `b
 
 - the detected repo and project id
 - affected-version conventions or branch policy specific to this repo
-- any advisory deliberately parked, and why
+- any advisory deliberately parked, and why — unless it's a `plan hold`, which already records it
 - `Last reconciled: <date>`
 
 **Route a lesson before writing it:**
