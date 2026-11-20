@@ -72,6 +72,7 @@ Because you were asked to save it, or you're running under the `security-advisor
 ```
 - Analysis model: <model(s)>
 - Verdict: 📝 **Valid — <severity> (<CVSS score>)**
+- Related: GHSA-xxxx-xxxx-xxxx[, GHSA-…]
 
 ## Analysis
 <your analysis from step 2>
@@ -93,5 +94,6 @@ For a decline, `## Advisory Draft` is replaced by `## Decline` holding the ratio
 - **Name the scratchpad** `Advisory <GHSA-ID> — <GHSA summary>`, unless you were given an exact name.
 - **The metadata block comes first and stays bulleted.** Solo's scratchpad view collapses consecutive plain lines onto one rendered line.
 - **`Analysis model`** — name the model you are, from your system context (e.g. `Opus 5`), not a generic "Claude". If more than one model contributed, list each in order.
+- **`Related`** is optional. Include it only for other reports or advisories that overlap this one without being duplicates — same root cause or same fix, different finding. List full GHSA ids only, no explanation. A duplicate goes in the Verdict line instead, never here.
 - **`Verdict`** is the single source of truth for the outcome. Keep it in sync with the sections below whenever discussion changes your conclusion.
 - **Write the pad only once it's complete.** Under an orchestrator, a `Verdict:` line is read as "finished".
