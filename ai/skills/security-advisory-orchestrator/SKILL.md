@@ -33,7 +33,7 @@ Run it from the repo checkout. It detects the Solo project, the repo and the mas
 
 ## Setup — every invocation
 
-1. `ToolSearch("select:mcp__solo__whoami,mcp__solo__kv_set,mcp__solo__rename_process,mcp__solo__send_input,mcp__solo__close_process,mcp__solo__get_process_output,mcp__solo__timer_fire_when_idle_all")`
+1. `ToolSearch("select:mcp__solo__whoami,mcp__solo__kv_set,mcp__solo__rename_process,mcp__solo__send_input,mcp__solo__close_process,mcp__solo__get_process_output,mcp__solo__timer_fire_when_idle_all,mcp__solo__spawn_agent")`
 2. `whoami()` → your process id and project id.
 3. `kv_set(project_id=<project id>, key="security_advisory_orchestrator_process_id", value=<your process id>)` — unconditionally, never `kv_get` first. Agents read it to ping you; a stale id sends their pings to a dead or unrelated process.
 4. `rename_process` yourself to exactly `Security Advisories` if you aren't already.
@@ -55,6 +55,9 @@ Agents are found by name. **Every advisory agent is named `GHSA-<short-id> - <la
 - **Discuss an advisory** whose agent is gone ("open an agent for GHSA-…") → the same `adv-orch spawn <GHSA>`. With an existing pad, the script spawns a discussion agent that reads the pad and waits — no backstop needed. If the advisory already has a running agent, the script refuses; point the user at that agent, or `send_input` the user's message to it and relay the reply.
 - **Reconcile / "clean up" / "status report"** → `adv-orch reconcile --apply`. It archives pads and closes agents of published, closed or withdrawn GHSAs, prunes finished Fix plan entries, and flags two Running agents on one advisory (ask which to keep; never close either unasked).
 - **Plan decisions** → `adv-orch plan …` — see Fix plan below.
+- **`Plan fixes.`** (from the user or the plan page) → `adv-orch plan propose`. It spawns a fix planner; arm a backstop on it the same way as for advisory agents (`body="Backstop: fix planner"`). When the planner goes idle it has written its proposal and is waiting for the user's approval in its own terminal — tell the user, with the planner's process id. Don't relay or summarise the proposal.
+- **`Start fix <fix-id>.`** (from the user or the plan page) → `adv-orch plan fix start <fix-id>`, then call `mcp__solo__spawn_agent` with exactly the JSON arguments it prints (don't edit the prompt). Report the branch, worktree and the new agent's process id.
+- **`Fix plan updated`** or **`Fix ready: <fix-id>`** ping → `adv-orch board`, report what changed, nothing more.
 
 A non-zero exit or an `ERROR` line means the script refused to guess — see `references/troubleshooting.md`. Never hand-edit the table to work around it.
 
@@ -76,12 +79,15 @@ Commands (`adv-orch help` has the flags; every mutating one takes `--dry-run`):
 - `plan fix add <id> --label "…" --lines 5.x,6.x [--advisory <ghsa>]…`, `plan fix set <id> …`, `plan fix branch <id> --line 5.x --name <branch>` (or `--remove`), `plan fix rm <id>`
 - `plan absorb <ghsa> --into <ghsa> --relation duplicate|overlaps|internal [--credit] [--close now|after_publish]`, `plan unabsorb <ghsa>`
 - `plan hold <ghsa> "reason"`, `plan unhold <ghsa>`
+- `plan batch <file>` — the `plan …` commands in a file, one per line, applied in one write (or none). `--dry-run` shows the plan after all of them.
+- `plan propose` — spawns `fix-planner: <date>`, an Opus agent that reads the pads of valid advisories not yet in a fix, proposes how to group them (new fixes, joining existing ones, absorbs) in a `Fix plan proposal — <date>` pad (same suffix as the planner's name, e.g. `<date>-2`), and waits for the user's approval before applying it with `plan batch`. It archives its proposal pad once the batch is applied, or if the user rejects it outright. Refuses while a planner is running. Grouping needs code-level judgement, so it's the planner's job, never yours — you only start it.
+- `plan fix start <id> [--line 5.x] [--name <branch>]` — fetches the line (oldest without a branch by default), adds a local branch and a worktree at `<repo>/.claude/worktrees/<branch>` from `origin/<line>` with no upstream, records the branch in the plan, and prints the `spawn_agent` arguments for the fix's implementer (`<id>: implementer`, or `<id>: <line> implementer` for a later line). The Solo CLI can't set an agent's working directory, so you make that call. If the implementer is gone, `--respawn [--line …]` prints the arguments again for the existing branch.
 
 Fix ids are kebab-case slugs, and also the naming prefix for any Solo agent working on that fix: `<id>: <role>`.
 
 **Labels and hold reasons are neutral.** "Authorize CP tree endpoints", not which endpoint leaks what to whom. No exploit paths, no endpoint-plus-impact, no severity — the master pad is long-lived and widely read, same as Notes.
 
-Branches in the plan are local names. Nothing here pushes, opens a PR, or touches GitHub; the read-only constraint above is unchanged. Once a fix has at least one advisory and every GHSA it mentions is published, closed or withdrawn, `reconcile --apply` drops the fix together with the entries absorbed into it. An absorbed entry whose target is in a fix only goes with that fix. One whose target is in no fix is dropped once both are finished, and a hold once its GHSA is.
+Branches in the plan are local names. Nothing here pushes, opens a PR, or touches GitHub; the read-only constraint above is unchanged. `fix start` fetches, which is a read. Once a fix has at least one advisory and every GHSA it mentions is published, closed or withdrawn, `reconcile --apply` drops the fix together with the entries absorbed into it. An absorbed entry whose target is in a fix only goes with that fix. One whose target is in no fix is dropped once both are finished, and a hold once its GHSA is.
 
 ## Output discipline: state, not substance
 
@@ -91,7 +97,8 @@ Your messages cover state changes only: agents spawned (GHSA, process id), icons
 
 ## Standing rules
 
-- Never spawn an agent unless the user gives you a GHSA.
+- Never spawn an agent unless the user gives you a GHSA, asks for a fix plan (`Plan fixes.`) or asks to start a fix (`Start fix <id>.`).
+- Fix implementers are the only agents that change code, and only in their own worktree, locally: they commit with the user's approval and never push. Advisory agents, the planner and you never touch the working tree.
 - Never write anything to GitHub, and never let an agent do so.
 - Never analyse an advisory yourself, and never add to a task beyond what the script sends — the only permitted addition is the user's own context via `--concern`. Your framing would bias the agent's security judgement.
 - Keep advisory agents running after they finish — they are the discussion thread, with the report and their reasoning loaded. Agents close only in `reconcile`.

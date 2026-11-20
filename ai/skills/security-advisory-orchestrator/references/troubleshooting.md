@@ -45,3 +45,10 @@ It shouldn't — the constraint leads its task. If it happens anyway, tell the u
 
 - **A rule broken by the change** (advisory already in another fix, target itself absorbed, branch line not in the fix's lines, GHSA not in the repo) → tell the user what conflicts; the fix is usually a second `plan` command first (e.g. `plan fix set <id> --remove-advisory …`).
 - **`hand-edited into a shape adv-orch can't read`** or **`must hold exactly one ```yaml block`** → someone edited the `## Fix plan` section by hand. Tell the user; don't patch the YAML yourself. `reconcile` skips pruning until it's fixed.
+
+## `plan fix start` / `plan propose`
+
+- **`already exists — pick another with --name`** → a local branch, `origin/<name>` or the worktree directory is already there. Ask the user whether to pass `--name` or clean the old one up; never delete a branch or worktree yourself.
+- **`worktree … created, but recording the branch failed`** → the worktree and branch exist but the plan doesn't know. Fix the reported problem, then run the two commands the error names (`plan fix branch …`, then `plan fix start … --respawn`).
+- **`spawn_agent` failed after `fix start`** → the branch is recorded, so a plain rerun refuses. `plan fix start <id> --respawn [--line …]` prints the arguments again.
+- **`a fix planner is already running`** → point the user at that planner's terminal; it's either drafting or waiting for approval.

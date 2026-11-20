@@ -24,6 +24,11 @@ const SLUG_RE = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 const VERSION_LINE_RE = /^[0-9A-Za-z][0-9A-Za-z._-]*$/;
 const BRANCH_RE = /^(?!-)(?!.*\.\.)(?!.*\/\/)(?!.*\.lock$)[A-Za-z0-9._\/-]+(?<![./])$/;
 const LABEL_MAX = 100;
+const PLANNER_PREFIX = 'fix-planner: ';
+const PROPOSAL_TAGS = ['advisory', 'fix-plan-proposal'];
+const SCRIPT_PATH = '~/.claude/skills/security-advisory-orchestrator/scripts/adv-orch';
+const BATCH_DIR = '/tmp/adv-orch';
+const BATCH_COMMANDS = ['fix', 'absorb', 'unabsorb', 'hold', 'unhold'];
 
 const USAGE = `Usage: adv-orch <command> [options]
 
@@ -42,7 +47,14 @@ const USAGE = `Usage: adv-orch <command> [options]
   plan unabsorb <ghsa>
   plan hold <ghsa> "reason"
   plan unhold <ghsa>
+  plan batch <file>                      Apply the plan commands in <file> (one per line, # comments) as one write
                                          Every mutating plan command takes --dry-run (prints the resulting YAML, writes nothing)
+
+  plan propose [--dry-run]               Spawn a fix-planner agent to group valid, unplanned advisories into fixes
+  plan fix start <id> [--line 5.x] [--name <branch>] [--dry-run]
+                                         Fetch the line, add a worktree + local branch, record it, print the implementer spawn
+  plan fix start <id> --respawn [--line 5.x]
+                                         Print the implementer spawn again for a branch that's already started
 
 Global: --project-id <id> overrides project detection.`;
 
@@ -126,7 +138,7 @@ function gh(args) {
 // Context
 
 function parseArgs(argv) {
-    const booleans = new Set(['apply', 'dry-run', 'help', 'credit', 'remove']);
+    const booleans = new Set(['apply', 'dry-run', 'help', 'credit', 'remove', 'respawn']);
     const lists = new Set(['advisory', 'add-advisory', 'remove-advisory']);
     const opts = { _: [] };
 
@@ -1054,7 +1066,7 @@ function planChange(sub, args, opts) {
             };
         }
 
-        refuse(`unknown plan fix action "${action ?? ''}" — add, set, branch or rm`);
+        refuse(`unknown plan fix action "${action ?? ''}" — add, set, branch, rm or start`);
     }
 
     if (sub === 'absorb') {
@@ -1101,39 +1113,318 @@ function planChange(sub, args, opts) {
         };
     }
 
-    refuse(`unknown plan command "${sub}" — show, fix, absorb, unabsorb, hold or unhold`);
+    refuse(`unknown plan command "${sub}" — show, fix, absorb, unabsorb, hold, unhold, batch or propose`);
+}
+
+function shellWords(line) {
+    const words = [];
+    let word = null;
+    let quote = null;
+
+    for (let i = 0; i < line.length; i++) {
+        const c = line[i];
+        if (quote === "'") {
+            if (c === "'") quote = null;
+            else word += c;
+        } else if (quote === '"') {
+            if (c === '"') quote = null;
+            else if (c === '\\' && /["\\$`]/.test(line[i + 1] ?? '')) word += line[++i];
+            else word += c;
+        } else if (/\s/.test(c)) {
+            if (word !== null) words.push(word);
+            word = null;
+        } else if (c === "'" || c === '"') {
+            quote = c;
+            word ??= '';
+        } else if (c === '\\' && i + 1 < line.length) {
+            word = (word ?? '') + line[++i];
+        } else {
+            word = (word ?? '') + c;
+        }
+    }
+
+    if (quote) return null;
+    if (word !== null) words.push(word);
+    return words;
+}
+
+function batchChanges(file) {
+    let text;
+    try {
+        text = fs.readFileSync(file, 'utf8');
+    } catch (e) {
+        fail(`can't read ${file}: ${e.code ?? e.message}`);
+    }
+
+    const changes = [];
+    for (const [index, raw] of text.split('\n').entries()) {
+        const line = raw.trim();
+        if (!line || line.startsWith('#')) continue;
+        const where = `${file} line ${index + 1}`;
+        let words = shellWords(line);
+        if (!words) refuse(`${where}: unterminated quote`);
+        if (/(^|\/)adv-orch$/.test(words[0])) words = words.slice(1);
+        if (words[0] !== 'plan') refuse(`${where}: expected a "plan …" command`);
+        const opts = parseArgs(words.slice(1));
+        const [sub, ...args] = opts._;
+        if (!BATCH_COMMANDS.includes(sub) || (sub === 'fix' && args[0] === 'start')) refuse(`${where}: "plan ${[sub, sub === 'fix' ? args[0] : ''].filter(Boolean).join(' ')}" can't go in a batch`);
+        for (const flag of ['dry-run', 'project-id', 'apply']) if (opts[flag] !== undefined) refuse(`${where}: --${flag} doesn't belong on a batch line`);
+        try {
+            changes.push(planChange(sub, args, opts));
+        } catch (e) {
+            if (e instanceof Refusal) refuse(...e.lines.map((l) => `${where}: ${l}`));
+            throw e;
+        }
+    }
+
+    if (!changes.length) refuse(`${file} has no plan commands`);
+    return changes;
+}
+
+function applyChanges(content, changes, advisories) {
+    const next = readPlan(content);
+    const summaries = changes.map((change) => change(next));
+    normalizePlan(next);
+    const problems = planProblems(next, advisories);
+    if (problems.length) refuse(...problems);
+    return { plan: next, summary: summaries.join('; ') };
 }
 
 function plan(ctx, opts) {
     const [sub, ...args] = opts._;
     if (!sub || sub === 'show') return planShow(ctx);
+    if (sub === 'propose') return planPropose(ctx, opts);
+    if (sub === 'fix' && args[0] === 'start') return fixStart(ctx, args.slice(1), opts);
 
-    const change = planChange(sub, args, opts);
+    let changes;
+    if (sub === 'batch') {
+        if (args.length !== 1) refuse('plan batch takes exactly one file');
+        changes = batchChanges(args[0]);
+    } else {
+        changes = [planChange(sub, args, opts)];
+    }
     const advisories = listAdvisories(ctx);
-    let summary;
-
-    const apply = (content) => {
-        const next = readPlan(content);
-        summary = change(next);
-        normalizePlan(next);
-        const problems = planProblems(next, advisories);
-        if (problems.length) refuse(...problems);
-        return next;
-    };
 
     if (opts['dry-run']) {
         const master = findMaster(ctx, { create: false });
-        const next = apply(master?.content);
+        const { plan: next, summary } = applyChanges(master?.content, changes, advisories);
         console.log(`plan (dry run, not written): ${summary}`);
         console.log(emitPlan(next).join('\n'));
         return 0;
     }
 
+    let summary;
     const master = findMaster(ctx, { create: true });
-    const written = writeMaster(ctx, master, (content) => withPlan(content, apply(content)));
+    const written = writeMaster(ctx, master, (content) => {
+        const result = applyChanges(content, changes, advisories);
+        summary = result.summary;
+        return withPlan(content, result.plan);
+    });
     console.log(`plan: ${summary} — ${padUrl(ctx, written)}`);
 
     return 0;
+}
+
+function today() {
+    return new Date().toLocaleDateString('en-CA');
+}
+
+function agentTool() {
+    const tool = solo(['agents', 'list']).agentTools.find((t) => t.enabled && t.name === AGENT_TOOL);
+    if (!tool) fail(`no enabled Solo agent tool named "${AGENT_TOOL}"`);
+    return tool;
+}
+
+function listProcesses(ctx) {
+    return soloPaged(['processes', 'list', '--project-id', String(ctx.projectId)], 'processes');
+}
+
+function padLink(ctx, id, pad) {
+    return pad ? `[${id}](${padUrl(ctx, pad)}) — pad "${pad.name}" (id ${pad.id})` : `${id} — no advisory pad`;
+}
+
+function advisoryPadLookup(ctx, advisories) {
+    const pads = listAdvisoryPads(ctx);
+    return (id) => {
+        const adv = advisories.byId.get(id);
+        return adv ? canonicalPad(adv, pads.get(id)).pad ?? null : null;
+    };
+}
+
+function planPropose(ctx, opts) {
+    const processes = listProcesses(ctx);
+    const live = processes.filter((p) => p.name?.startsWith(PLANNER_PREFIX) && p.status === 'running');
+    if (live.length) fail(`a fix planner is already running: ${live.map((p) => `${p.id} "${p.name}"`).join(', ')}`);
+
+    const master = findMaster(ctx, { create: false });
+    const current = readPlan(master?.content);
+    const advisories = listAdvisories(ctx);
+    const padFor = advisoryPadLookup(ctx, advisories);
+    const inFix = new Set(current.fixes.flatMap((f) => f.advisories));
+
+    const unplanned = [];
+    for (const [id] of [...advisories.byId].sort(([, a], [, b]) => Date.parse(b.created_at) - Date.parse(a.created_at))) {
+        if (!active(advisories, id) || inFix.has(id) || current.absorbed[id]) continue;
+        const pad = padFor(id);
+        if (!pad || parseVerdict(readPad(ctx, pad.id, 30).content).icon !== '📝') continue;
+        const held = current.holds[id] ? ` (held: ${current.holds[id]})` : '';
+        unplanned.push(`- ${padLink(ctx, id, pad)}${held}`);
+    }
+    if (!unplanned.length) fail('no valid advisories outside the Fix plan — nothing to propose');
+
+    const date = today();
+    const names = new Set(processes.map((p) => p.name));
+    let name = `${PLANNER_PREFIX}${date}`;
+    for (let n = 2; names.has(name); n++) name = `${PLANNER_PREFIX}${date}-${n}`;
+    const batchFile = path.join(BATCH_DIR, `${name.replace(/[^A-Za-z0-9-]+/g, '-').replace(/-+/g, '-')}.plan`);
+
+    const planned = current.fixes.flatMap((f) => f.advisories).sort().map((id) => `- ${padLink(ctx, id, padFor(id))}`);
+    const task = template('planner-task', {
+        repo: ctx.repo,
+        pwd: ctx.pwd,
+        projectId: ctx.projectId,
+        unplanned: unplanned.join('\n'),
+        currentPlan: ['```yaml', ...emitPlan(normalizePlan(current)), '```'].join('\n'),
+        plannedPads: planned.length ? planned.join('\n') : '- (none)',
+        proposalPad: `Fix plan proposal — ${name.slice(PLANNER_PREFIX.length)}`,
+        proposalTags: JSON.stringify(PROPOSAL_TAGS),
+        batchFile,
+        script: SCRIPT_PATH,
+    });
+
+    if (opts['dry-run']) {
+        console.log(`plan propose (dry run, nothing spawned): agent "${name}" on ${AGENT_TOOL}, ${unplanned.length} unplanned advisor${unplanned.length > 1 ? 'ies' : 'y'}, batch file ${batchFile}`);
+        console.log(`--- task ---\n${task}`);
+        return 0;
+    }
+
+    const tool = agentTool();
+    fs.mkdirSync(path.dirname(batchFile), { recursive: true });
+    const proc = solo(['processes', 'spawn', '--project-id', String(ctx.projectId), '--kind', 'agent',
+        '--agent-tool-id', String(tool.id), '--name', name, '--arg', task]).process;
+    console.log(`spawned fix planner → agent ${proc.id} "${proc.name}" on ${AGENT_TOOL}; ${unplanned.length} unplanned advisor${unplanned.length > 1 ? 'ies' : 'y'} — arm the backstop`);
+
+    return 0;
+}
+
+function git(ctx, args, options) {
+    return run('git', ['-C', ctx.pwd, ...args], options);
+}
+
+function repoRoot(ctx) {
+    return path.dirname(git(ctx, ['rev-parse', '--path-format=absolute', '--git-common-dir']).stdout.trim());
+}
+
+function refExists(ctx, ref) {
+    return git(ctx, ['show-ref', '--verify', '--quiet', ref], { allowFail: true }).status === 0;
+}
+
+function fixStart(ctx, args, opts) {
+    if (args.length !== 1) refuse('plan fix start takes exactly one fix id');
+    const id = args[0];
+    const master = findMaster(ctx, { create: false });
+    const current = readPlan(master?.content);
+    const fix = current.fixes.find((f) => f.id === id) ?? refuse(`no fix "${id}" in the plan`);
+    if (!fix.advisories.length) refuse(`fix ${id} has no advisories yet — add one with plan fix set ${id} --add-advisory <ghsa>`);
+
+    const lines = [...fix.lines].sort(compareLines);
+    const branchOn = (line) => fix.branches.find((b) => b.line === line);
+    const root = repoRoot(ctx);
+    const processes = listProcesses(ctx);
+    const runningNamed = (name) => processes.filter((p) => p.name === name && p.status === 'running');
+    let line = opts.line;
+    if (line !== undefined && !lines.includes(line)) refuse(`${line} isn't one of fix ${id}'s lines (${lines.join(', ')})`);
+
+    if (opts.respawn) {
+        if (opts.name !== undefined) refuse('--respawn uses the recorded branch; drop --name');
+        if (line === undefined) {
+            if (fix.branches.length !== 1) refuse(`fix ${id} has ${fix.branches.length} branches — pass --line`);
+            line = fix.branches[0].line;
+        }
+        const branch = branchOn(line)?.name ?? refuse(`fix ${id} has no branch on ${line} — start it without --respawn`);
+        const worktree = path.join(root, '.claude', 'worktrees', branch);
+        if (!fs.existsSync(worktree)) refuse(`no worktree at ${worktree} — recreate it, or plan fix branch ${id} --line ${line} --remove and start again`);
+        const agentName = fix.branches.length === 1 ? `${id}: implementer` : `${id}: ${line} implementer`;
+        const live = runningNamed(agentName);
+        if (live.length) refuse(`"${agentName}" is already running: ${live.map((p) => p.id).join(', ')}`);
+        printImplementerSpawn(ctx, { fix, line, branch, worktree, agentName, root });
+        return 0;
+    }
+
+    if (line === undefined) {
+        line = lines.find((l) => !branchOn(l)) ?? refuse(`every line of fix ${id} already has a branch (${fix.branches.map((b) => `${b.line} ${b.name}`).join(', ')})`);
+    } else if (branchOn(line)) {
+        refuse(`fix ${id} already has branch ${branchOn(line).name} on ${line} — use --respawn if its implementer is gone`);
+    }
+
+    const first = fix.branches.length === 0;
+    const branch = opts.name ?? (first ? id : `${id}-${line.replace(/[.x]/g, '') || line}`);
+    if (!BRANCH_RE.test(branch)) refuse(`"${branch}" isn't a valid branch name`);
+    const worktree = path.join(root, '.claude', 'worktrees', branch);
+    const agentName = first ? `${id}: implementer` : `${id}: ${line} implementer`;
+
+    const problems = [];
+    if (refExists(ctx, `refs/heads/${branch}`)) problems.push(`local branch ${branch} already exists`);
+    if (refExists(ctx, `refs/remotes/origin/${branch}`)) problems.push(`origin/${branch} already exists`);
+    if (fs.existsSync(worktree)) problems.push(`${worktree} already exists`);
+    const live = runningNamed(agentName);
+    if (live.length) problems.push(`"${agentName}" is already running: ${live.map((p) => p.id).join(', ')}`);
+    if (problems.length) refuse(...problems.map((p) => `${p} — pick another with --name, or clean it up first`));
+
+    const record = planChange('fix', ['branch', id], { line, name: branch });
+    const advisories = listAdvisories(ctx);
+    applyChanges(master?.content, [record], advisories);
+
+    const plan = `line ${line}, branch ${branch} from origin/${line}, worktree ${worktree}, agent "${agentName}"`;
+    if (opts['dry-run']) {
+        console.log(`plan fix start (dry run — nothing fetched, created or spawned): ${id}: ${plan}`);
+        return 0;
+    }
+
+    const tool = agentTool();
+    git(ctx, ['fetch', 'origin', line]);
+    if (git(ctx, ['ls-remote', '--exit-code', '--heads', 'origin', branch], { allowFail: true }).status === 0) {
+        refuse(`origin already has a branch named ${branch} — pick another with --name`);
+    }
+    git(ctx, ['worktree', 'add', '--no-track', '-b', branch, worktree, `refs/remotes/origin/${line}`]);
+
+    let written;
+    try {
+        written = writeMaster(ctx, findMaster(ctx, { create: true }), (content) => withPlan(content, applyChanges(content, [record], advisories).plan));
+    } catch (e) {
+        if (!(e instanceof Fail)) throw e;
+        refuse(`worktree ${worktree} created, but recording the branch failed: ${e.message}`,
+            `fix that, then run plan fix branch ${id} --line ${line} --name ${branch} and plan fix start ${id} --line ${line} --respawn`);
+    }
+
+    console.log(`fix ${id} started: ${plan} — ${padUrl(ctx, written)}`);
+    printImplementerSpawn(ctx, { fix, line, branch, worktree, agentName, root, tool });
+
+    return 0;
+}
+
+function printImplementerSpawn(ctx, { fix, line, branch, worktree, agentName, root, tool }) {
+    tool ??= agentTool();
+    const advisories = listAdvisories(ctx);
+    const padFor = advisoryPadLookup(ctx, advisories);
+    const others = fix.branches.filter((b) => b.line !== line);
+
+    const prompt = template('fix-task', {
+        fixId: fix.id,
+        label: fix.label,
+        repo: ctx.repo,
+        projectId: ctx.projectId,
+        line,
+        branch,
+        worktree,
+        repoRoot: root,
+        lines: fix.lines.join(', '),
+        otherBranches: others.length ? `Other branches for this fix: ${others.map((b) => `${b.name} (${b.line})`).join(', ')}.` : 'This is the fix\'s first branch.',
+        advisories: fix.advisories.map((id) => `- ${padLink(ctx, id, padFor(id))}`).join('\n'),
+    });
+
+    console.log('Spawn the implementer now — call mcp__solo__spawn_agent with exactly these arguments, then report its process id:');
+    console.log(JSON.stringify({ project_id: ctx.projectId, agent_tool_id: tool.id, name: agentName, working_dir: worktree, prompt }));
 }
 
 function template(name, vars) {
@@ -1161,8 +1452,7 @@ function spawn(ctx, opts) {
     const { pad, error } = canonicalPad(adv, listAdvisoryPads(ctx).get(id));
     if (error) fail(`${id}: ${error}`);
 
-    const tool = solo(['agents', 'list']).agentTools.find((t) => t.enabled && t.name === AGENT_TOOL);
-    if (!tool) fail(`no enabled Solo agent tool named "${AGENT_TOOL}"`);
+    const tool = agentTool();
 
     const concern = opts.concern ? oneLine(opts.concern) : '';
     const vars = { ghsa: id, repo: ctx.repo, pwd: ctx.pwd, projectId: ctx.projectId, tag: id.toLowerCase(), agentPrefix: agentPrefix(id) };
