@@ -136,6 +136,29 @@ function sendWhenReady(ctx, processId, text, what) {
     }
 }
 
+// Goes through Solo's MCP server rather than the CLI so the caller is identified (via the inherited
+// SOLO_PROCESS_ID) and Solo nests the spawned agent under it. The CLI has no caller identity.
+const SOLO_MCP = '/Applications/Solo.app/Contents/MacOS/mcp';
+
+function soloMcp(tool, args) {
+    const input = [
+        { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'pr-orch', version: '1' } } },
+        { jsonrpc: '2.0', method: 'notifications/initialized' },
+        { jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: tool, arguments: args } },
+    ].map(m => JSON.stringify(m)).join('\n') + '\n';
+
+    const result = spawnSync(SOLO_MCP, [], { input, encoding: 'utf8', timeout: 60000 });
+    if (result.error) fail(`solo mcp ${tool}: ${result.error.message}`);
+
+    const response = result.stdout.split('\n').filter(Boolean).map(line => JSON.parse(line)).find(m => m.id === 2);
+    const text = response?.result?.content?.[0]?.text;
+    if (!response || response.error || response.result.isError) {
+        fail(`solo mcp ${tool}: ${response?.error?.message ?? text ?? (result.stderr.trim() || 'no response')}`);
+    }
+
+    return JSON.parse(text);
+}
+
 function soloPaged(args, key) {
     const items = [];
     let offset = 0;
@@ -1317,8 +1340,9 @@ function planPropose(ctx, opts) {
 
     const tool = agentTool();
     fs.mkdirSync(path.dirname(batchFile), { recursive: true });
-    const proc = solo(['processes', 'spawn', '--project-id', String(ctx.projectId), '--kind', 'agent',
-        '--agent-tool-id', String(tool.id), '--name', name]).process;
+    const spawned = soloMcp('spawn_agent', { agent_tool_id: tool.id, project_id: ctx.projectId,
+        name, include_agent_instructions: false });
+    const proc = { id: spawned.process_id, name: spawned.name };
     sendWhenReady(ctx, proc.id, task, 'fix planner');
     console.log(`spawned fix planner → agent ${proc.id} "${proc.name}" on ${AGENT_TOOL}; ${unplanned.length} unplanned advisor${unplanned.length > 1 ? 'ies' : 'y'} — arm the backstop`);
 
@@ -1478,8 +1502,9 @@ function spawn(ctx, opts) {
         ? template('discuss-task', { ...vars, padName: pad.name, concern: concern ? `\nThe user wants to talk about: ${concern}\n` : '' })
         : template('advisory-task', { ...vars, padName: padName(adv), concern: concern ? `\nThe user raised this when asking for the analysis: ${concern}\n` : '' });
 
-    const proc = solo(['processes', 'spawn', '--project-id', String(ctx.projectId), '--kind', 'agent',
-        '--agent-tool-id', String(tool.id), '--name', `${agentPrefix(id)} - pending`]).process;
+    const spawned = soloMcp('spawn_agent', { agent_tool_id: tool.id, project_id: ctx.projectId,
+        name: `${agentPrefix(id)} - pending`, include_agent_instructions: false });
+    const proc = { id: spawned.process_id, name: spawned.name };
     sendWhenReady(ctx, proc.id, task, id);
 
     const what = pad ? `discussion agent, pad ${padUrl(ctx, pad)}` : 'analysis — arm the backstop';
