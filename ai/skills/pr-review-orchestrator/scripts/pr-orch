@@ -716,6 +716,23 @@ function nudge(ctx, opts) {
     return board(ctx);
 }
 
+// A fresh agent refuses multiline input until its TUI enables bracketed paste (~1-2s after spawn).
+function sendWhenReady(ctx, processId, text, what) {
+    const deadline = Date.now() + 60000;
+
+    for (;;) {
+        try {
+            return solo(['processes', 'input', String(processId), '--project-id', String(ctx.projectId), '--text', '-'], text);
+        } catch (e) {
+            if (e.code === 'conflict' && /bracketed paste/.test(e.message) && Date.now() < deadline) {
+                Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 500);
+                continue;
+            }
+            fail(`${what}: spawned agent ${processId} but sending its task failed (${e.message}) — close it and spawn again`);
+        }
+    }
+}
+
 function spawn(ctx, opts) {
     const [n, ...extra] = prNumbers(opts._);
     if (!n || extra.length) fail('spawn takes exactly one PR number');
@@ -764,7 +781,9 @@ function spawn(ctx, opts) {
     }
 
     const proc = solo(['processes', 'spawn', '--project-id', String(ctx.projectId), '--kind', 'agent',
-        '--agent-tool-id', String(tool.id), '--name', `${n} - ${label}`, '--arg', task]).process;
+        '--agent-tool-id', String(tool.id), '--name', `${n} - ${label}`]).process;
+
+    sendWhenReady(ctx, proc.id, task, `#${n}`);
 
     if (!discuss) {
         const state = loadState(ctx);

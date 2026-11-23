@@ -119,6 +119,23 @@ function solo(args, input) {
     return out.data;
 }
 
+// A fresh agent refuses multiline input until its TUI enables bracketed paste (~1-2s after spawn).
+function sendWhenReady(ctx, processId, text, what) {
+    const deadline = Date.now() + 60000;
+
+    for (;;) {
+        try {
+            return solo(['processes', 'input', String(processId), '--project-id', String(ctx.projectId), '--text', '-'], text);
+        } catch (e) {
+            if (e.code === 'conflict' && /bracketed paste/.test(e.message) && Date.now() < deadline) {
+                Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 500);
+                continue;
+            }
+            fail(`${what}: spawned agent ${processId} but sending its task failed (${e.message}) — close it and spawn again`);
+        }
+    }
+}
+
 function soloPaged(args, key) {
     const items = [];
     let offset = 0;
@@ -1301,7 +1318,8 @@ function planPropose(ctx, opts) {
     const tool = agentTool();
     fs.mkdirSync(path.dirname(batchFile), { recursive: true });
     const proc = solo(['processes', 'spawn', '--project-id', String(ctx.projectId), '--kind', 'agent',
-        '--agent-tool-id', String(tool.id), '--name', name, '--arg', task]).process;
+        '--agent-tool-id', String(tool.id), '--name', name]).process;
+    sendWhenReady(ctx, proc.id, task, 'fix planner');
     console.log(`spawned fix planner → agent ${proc.id} "${proc.name}" on ${AGENT_TOOL}; ${unplanned.length} unplanned advisor${unplanned.length > 1 ? 'ies' : 'y'} — arm the backstop`);
 
     return 0;
@@ -1461,7 +1479,8 @@ function spawn(ctx, opts) {
         : template('advisory-task', { ...vars, padName: padName(adv), concern: concern ? `\nThe user raised this when asking for the analysis: ${concern}\n` : '' });
 
     const proc = solo(['processes', 'spawn', '--project-id', String(ctx.projectId), '--kind', 'agent',
-        '--agent-tool-id', String(tool.id), '--name', `${agentPrefix(id)} - pending`, '--arg', task]).process;
+        '--agent-tool-id', String(tool.id), '--name', `${agentPrefix(id)} - pending`]).process;
+    sendWhenReady(ctx, proc.id, task, id);
 
     const what = pad ? `discussion agent, pad ${padUrl(ctx, pad)}` : 'analysis — arm the backstop';
     console.log(`spawned ${id} → agent ${proc.id} "${proc.name}" on ${AGENT_TOOL}; ${what}`);
